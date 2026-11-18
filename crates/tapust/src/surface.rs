@@ -250,6 +250,7 @@ impl Drop for Surface {
 }
 
 /// ghostty's surface id: random and never 0.
+#[cfg(unix)]
 fn surface_id() -> u64 {
     loop {
         let mut id = 0u64;
@@ -261,10 +262,36 @@ fn surface_id() -> u64 {
     }
 }
 
-/// ghostty's internal_os.open on Linux.
-pub fn xdg_open(url: impl AsRef<std::ffi::OsStr>) {
+/// ghostty's surface id: random and never 0. The keys of a new hash state
+/// come from the system's random source.
+#[cfg(windows)]
+fn surface_id() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    loop {
+        let id = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// ghostty's internal_os.open on Linux: a path or URL in the desktop's
+/// application for it.
+#[cfg(unix)]
+pub fn open_default(url: impl AsRef<std::ffi::OsStr>) {
     if let Err(err) = std::process::Command::new("xdg-open").arg(url).stdout(std::process::Stdio::null()).spawn() {
         eprintln!("tapust: cannot run xdg-open: {err}");
+    }
+}
+
+/// A path or URL in the default application for it, through GIO.
+#[cfg(windows)]
+pub fn open_default(url: impl AsRef<std::ffi::OsStr>) {
+    let url = url.as_ref();
+    let path = std::path::Path::new(url);
+    let uri = if path.is_absolute() { gio::File::for_path(path).uri().to_string() } else { url.to_string_lossy().into_owned() };
+    if let Err(err) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
+        eprintln!("tapust: cannot open {uri}: {err}");
     }
 }
 
@@ -1698,13 +1725,14 @@ impl Surface {
     /// file:// URLs go to xdg-open, other URIs to the OpenURI portal.
     fn open_link(&self, text: &str) {
         let pwd = self.draw.borrow().shared.as_ref().and_then(|s| s.term.lock().reported_cwd().map(str::to_owned));
-        let resolved = (!text.starts_with('/'))
+        let absolute = |p: &str| std::path::Path::new(p).is_absolute();
+        let resolved = (!absolute(text))
             .then(|| pwd.map(|dir| resolve_path(&dir, text)))
             .flatten()
             .filter(|p| std::path::Path::new(p).exists());
         let url = resolved.unwrap_or_else(|| text.to_owned());
-        if url.starts_with('/') || url.starts_with("file://") {
-            xdg_open(&url);
+        if absolute(&url) || url.starts_with("file://") {
+            open_default(&url);
             return;
         }
         let fallback = url.clone();
@@ -1713,7 +1741,7 @@ impl Surface {
             gio::Cancellable::NONE,
             move |result| {
                 if result.is_err() {
-                    xdg_open(&fallback);
+                    open_default(&fallback);
                 }
             },
         );

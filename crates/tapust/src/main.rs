@@ -19,6 +19,7 @@ mod renderer;
 mod scroll;
 mod search;
 mod selection;
+#[cfg(unix)]
 mod shell;
 mod surface;
 mod theme;

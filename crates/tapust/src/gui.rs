@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -737,14 +738,30 @@ impl App {
             }
         };
         if !new_window {
-            surface::xdg_open(path.as_os_str());
+            surface::open_default(path.as_os_str());
             return;
         }
         let editor = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var_os(v).filter(|e| !e.is_empty()));
-        let mut line = editor.unwrap_or_else(|| "vi".into());
-        line.push(" ");
-        line.push(shell_quote(path.as_os_str()));
-        *self.command.borrow_mut() = Some(vec!["/bin/sh".into(), "-c".into(), line]);
+        #[cfg(unix)]
+        let command = {
+            let mut line = editor.unwrap_or_else(|| "vi".into());
+            line.push(" ");
+            line.push(shell_quote(path.as_os_str()));
+            vec!["/bin/sh".into(), "-c".into(), line]
+        };
+        // Without a shell to read $EDITOR as a command line, its words and
+        // the path; without an editor, the file's default application.
+        #[cfg(windows)]
+        let command = {
+            let Some(editor) = editor else {
+                surface::open_default(path.as_os_str());
+                return;
+            };
+            let mut words: Vec<OsString> = editor.to_string_lossy().split_whitespace().map(OsString::from).collect();
+            words.push(path.into_os_string());
+            words
+        };
+        *self.command.borrow_mut() = Some(command);
         self.new_window(None);
     }
 
@@ -826,6 +843,7 @@ impl App {
         self.application.add_action(&reload);
         // A request to stop from outside ends the sessions like an
         // unconfirmed quit, so the panes hang up their programs.
+        #[cfg(unix)]
         for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
             let weak = Rc::downgrade(self);
             glib::unix_signal_add_local(signal, move || {
@@ -3008,6 +3026,7 @@ fn create_config(path: &Path) -> Result<(), String> {
 }
 
 /// `word` quoted for /bin/sh.
+#[cfg(unix)]
 fn shell_quote(word: &std::ffi::OsStr) -> OsString {
     let mut quoted = b"'".to_vec();
     for &b in word.as_bytes() {
