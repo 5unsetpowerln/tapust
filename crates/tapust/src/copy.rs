@@ -101,34 +101,88 @@ fn is_lowercase(s: &str) -> bool {
     !s.bytes().any(|b| b.is_ascii_uppercase())
 }
 
+#[cfg(unix)]
+use posix::Regex;
+
+#[cfg(windows)]
+use oniguruma::Regex;
+
 /// A POSIX extended regular expression, compiled and run with the C
 /// library's regcomp and regexec as tmux does.
-struct Regex(Box<libc::regex_t>);
+#[cfg(unix)]
+mod posix {
+    use std::ffi::{CStr, CString};
 
-impl Regex {
-    fn new(pattern: &str, icase: bool) -> Option<Regex> {
-        let pattern = CString::new(pattern).ok()?;
-        // SAFETY: regex_t is plain data that regcomp fills in.
-        let mut reg: Box<libc::regex_t> = Box::new(unsafe { std::mem::zeroed() });
-        let flags = libc::REG_EXTENDED | if icase { libc::REG_ICASE } else { 0 };
-        // SAFETY: `reg` and `pattern` are valid; a failed regcomp needs no regfree.
-        (unsafe { libc::regcomp(&mut *reg, pattern.as_ptr(), flags) } == 0).then_some(Regex(reg))
+    pub(super) struct Regex(Box<libc::regex_t>);
+
+    impl Regex {
+        pub(super) fn new(pattern: &str, icase: bool) -> Option<Regex> {
+            let pattern = CString::new(pattern).ok()?;
+            // SAFETY: regex_t is plain data that regcomp fills in.
+            let mut reg: Box<libc::regex_t> = Box::new(unsafe { std::mem::zeroed() });
+            let flags = libc::REG_EXTENDED | if icase { libc::REG_ICASE } else { 0 };
+            // SAFETY: `reg` and `pattern` are valid; a failed regcomp needs no regfree.
+            (unsafe { libc::regcomp(&mut *reg, pattern.as_ptr(), flags) } == 0).then_some(Regex(reg))
+        }
+
+        /// The byte range of the first match in `text`.
+        pub(super) fn exec(&self, text: &CStr, notbol: bool) -> Option<(usize, usize)> {
+            let mut m = libc::regmatch_t { rm_so: 0, rm_eo: 0 };
+            let flags = if notbol { libc::REG_NOTBOL } else { 0 };
+            // SAFETY: the expression was compiled and `text` is NUL terminated.
+            let found = unsafe { libc::regexec(&*self.0, text.as_ptr(), 1, &mut m, flags) } == 0;
+            found.then_some((m.rm_so as usize, m.rm_eo as usize))
+        }
     }
 
-    /// The byte range of the first match in `text`.
-    fn exec(&self, text: &CStr, notbol: bool) -> Option<(usize, usize)> {
-        let mut m = libc::regmatch_t { rm_so: 0, rm_eo: 0 };
-        let flags = if notbol { libc::REG_NOTBOL } else { 0 };
-        // SAFETY: the expression was compiled and `text` is NUL terminated.
-        let found = unsafe { libc::regexec(&*self.0, text.as_ptr(), 1, &mut m, flags) } == 0;
-        found.then_some((m.rm_so as usize, m.rm_eo as usize))
+    impl Drop for Regex {
+        fn drop(&mut self) {
+            // SAFETY: compiled by regcomp.
+            unsafe { libc::regfree(&mut *self.0) };
+        }
     }
 }
 
-impl Drop for Regex {
-    fn drop(&mut self) {
-        // SAFETY: compiled by regcomp.
-        unsafe { libc::regfree(&mut *self.0) };
+/// The same expressions where there is no regcomp: Oniguruma with POSIX
+/// extended syntax. Oniguruma backtracks and takes the first alternative
+/// that matches, where POSIX takes the longest match, so the leftmost
+/// match's start comes from a search and its end from the longest match
+/// there.
+#[cfg(any(windows, test))]
+mod oniguruma {
+    use std::ffi::CStr;
+
+    use onig::{Region, RegexOptions, SearchOptions, Syntax};
+
+    pub(super) struct Regex {
+        /// Finds where the leftmost match starts.
+        search: onig::Regex,
+        /// The longest match at a position.
+        longest: onig::Regex,
+    }
+
+    impl Regex {
+        pub(super) fn new(pattern: &str, icase: bool) -> Option<Regex> {
+            let base = if icase { RegexOptions::REGEX_OPTION_IGNORECASE } else { RegexOptions::REGEX_OPTION_NONE };
+            let syntax = Syntax::posix_extended();
+            let search = onig::Regex::with_options(pattern, base, syntax).ok()?;
+            let longest = onig::Regex::with_options(pattern, base | RegexOptions::REGEX_OPTION_FIND_LONGEST, syntax).ok()?;
+            Some(Regex { search, longest })
+        }
+
+        /// The byte range of the first match in `text`.
+        pub(super) fn exec(&self, text: &CStr, notbol: bool) -> Option<(usize, usize)> {
+            let text = text.to_str().ok()?;
+            let options = if notbol { SearchOptions::SEARCH_OPTION_NOTBOL } else { SearchOptions::SEARCH_OPTION_NONE };
+            let mut first = Region::new();
+            self.search.search_with_options(text, 0, text.len(), options, Some(&mut first))?;
+            let (start, end) = first.pos(0)?;
+            // Matching with FIND_LONGEST answers no match, but leaves the
+            // longest match at `start` in the region.
+            let mut longest = Region::new();
+            let _ = self.longest.match_with_options(text, start, options, Some(&mut longest));
+            Some(longest.pos(0).filter(|&(_, e)| e >= end).unwrap_or((start, end)))
+        }
     }
 }
 
