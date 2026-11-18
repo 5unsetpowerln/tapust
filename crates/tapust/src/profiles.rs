@@ -206,3 +206,69 @@ mod windows {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn panes_made_later_choose_among_two_profiles_or_more() {
+        assert_eq!(start(0, 0, false), Start::Configured);
+        assert_eq!(start(1, 0, false), Start::Profile(0));
+        assert_eq!(start(3, 2, true), Start::Profile(2));
+        assert_eq!(start(3, 2, false), Start::Choice);
+    }
+
+    #[test]
+    fn wsl_lists_its_distributions_in_utf16() {
+        let output = utf16("\u{feff}Ubuntu\r\nDebian\r\n\r\n");
+        assert_eq!(wsl_distributions(&output), ["Ubuntu", "Debian"]);
+        assert_eq!(wsl_distributions(&[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn configured_profiles_keep_their_order_and_the_named_default() {
+        let config = |text: &str| {
+            let mut c = Config::default();
+            for line in text.lines() {
+                let (key, value) = line.split_once(" = ").unwrap();
+                match key {
+                    "profile" => {
+                        let (name, line) = value.split_once(" = ").unwrap();
+                        c.profiles.push(config::Profile { name: name.into(), command: config::Command::Shell(line.into()) });
+                    }
+                    _ => c.default_profile = Some(value.into()),
+                }
+            }
+            c
+        };
+        let (list, default) = profiles(&config("profile = a = x\nprofile = b = y"));
+        let names: Vec<_> = list.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!((names, default), (vec!["a", "b"], 0));
+        assert_eq!(list[1].program, Program::ShellCommand("y".into()));
+        assert_eq!(profiles(&config("profile = a = x\nprofile = b = y\ndefault-profile = b")).1, 1);
+        // An unknown default falls back to the first.
+        assert_eq!(profiles(&config("profile = a = x\ndefault-profile = z")).1, 0);
+    }
+
+    #[test]
+    fn wsl_profiles_start_in_the_reported_linux_directory() {
+        let ubuntu = Profile {
+            name: "Ubuntu".into(),
+            program: Program::Argv(vec!["wsl.exe".into(), "-d".into(), "Ubuntu".into(), "--cd".into(), "~".into()]),
+            wsl: Some("Ubuntu".into()),
+        };
+        let argv = |program| match program {
+            Program::Argv(argv) => argv.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(argv(ubuntu.program_in(Some("/home/me"))), "wsl.exe -d Ubuntu --cd /home/me");
+        // A Windows directory is not one WSL's --cd takes as is.
+        assert_eq!(argv(ubuntu.program_in(Some(r"C:\Users\me"))), "wsl.exe -d Ubuntu --cd ~");
+        let cmd = Profile { name: "cmd".into(), program: Program::Argv(vec!["cmd.exe".into()]), wsl: None };
+        assert_eq!(argv(cmd.program_in(Some("/home/me"))), "cmd.exe");
+    }
+}
