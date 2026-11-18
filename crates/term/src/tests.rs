@@ -1263,6 +1263,7 @@ fn osc_133_marks_prompts_input_and_output() {
 }
 
 #[test]
+#[cfg(unix)]
 fn osc_7_follows_ghostty() {
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap().trim_end().to_owned();
     let mut t = term(10, 2);
