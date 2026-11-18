@@ -285,7 +285,7 @@ impl Default for Config {
 
 impl Config {
     pub fn font_family(&self) -> &str {
-        self.font_family.as_deref().unwrap_or(theme::FONT_FAMILY)
+        self.font_family.as_deref().unwrap_or_else(|| crate::font::default_family())
     }
 
     /// The terminal's configured colors; a cursor color of the cell's own

@@ -1,9 +1,13 @@
 //! Font loading and rasterization (FreeType and fontconfig through crossfont).
 
 use std::cell::RefCell;
+#[cfg(unix)]
 use std::ffi::CString;
-use std::io::{self, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::Write;
 use std::ops::Deref;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
 
@@ -14,6 +18,7 @@ use crossfont::{
 
 /// ghostty's default fonts, bundled: JetBrains Mono 2.304 (OFL) and Symbols
 /// Nerd Font 3.4.0 (MIT).
+#[cfg(unix)]
 const EMBEDDED: [(&str, &[u8]); 5] = [
     ("JetBrainsMono-Regular", include_bytes!("../fonts/JetBrainsMono-Regular.ttf")),
     ("JetBrainsMono-Bold", include_bytes!("../fonts/JetBrainsMono-Bold.ttf")),
@@ -22,6 +27,7 @@ const EMBEDDED: [(&str, &[u8]); 5] = [
     ("SymbolsNerdFont-Regular", include_bytes!("../fonts/SymbolsNerdFont-Regular.ttf")),
 ];
 
+#[cfg(unix)]
 #[link(name = "fontconfig")]
 unsafe extern "C" {
     fn FcConfigAppFontAddFile(config: *mut libc::c_void, file: *const libc::c_uchar) -> libc::c_int;
@@ -48,6 +54,7 @@ unsafe extern "C" {
 }
 
 /// The families of `pattern`, in order.
+#[cfg(unix)]
 unsafe fn families(pattern: *const libc::c_void) -> Vec<String> {
     let mut families = Vec::new();
     let mut s: *const libc::c_uchar = std::ptr::null();
@@ -62,6 +69,7 @@ unsafe fn families(pattern: *const libc::c_void) -> Vec<String> {
 /// its aliases (`monospace`). crossfont takes fontconfig's best match for any
 /// name, which for a family that is not there is some other font: the
 /// match must be `name` or a family fontconfig put before it in its place.
+#[cfg(unix)]
 pub fn family_exists(name: &str) -> bool {
     let Ok(family) = CString::new(name) else { return false };
     unsafe {
@@ -88,6 +96,7 @@ pub fn family_exists(name: &str) -> bool {
 /// without writing them to disk: each font lives in a memfd that stays open
 /// for the life of the process and is added as an application font through
 /// its `/proc/self/fd` path.
+#[cfg(unix)]
 pub fn register_embedded_fonts() -> io::Result<()> {
     for (name, data) in EMBEDDED {
         let name = CString::new(name).expect("font name");
@@ -105,6 +114,39 @@ pub fn register_embedded_fonts() -> io::Result<()> {
         let _ = file.into_raw_fd();
     }
     Ok(())
+}
+
+/// Whether DirectWrite has a font of the family `name`: crossfont's
+/// DirectWrite rasterizer finds a family by its exact name.
+#[cfg(windows)]
+pub fn family_exists(name: &str) -> bool {
+    let Ok(mut rasterizer) = Rasterizer::new() else { return false };
+    let desc = FontDesc::new(name, Style::Description { slant: Slant::Normal, weight: Weight::Normal });
+    rasterizer.load_font(&desc, Size::new(crate::theme::FONT_POINTS)).is_ok()
+}
+
+/// On Windows the bundled fonts are not registered: crossfont's DirectWrite
+/// rasterizer reads the installed fonts only, so the default family is an
+/// installed one ([`default_family`]).
+#[cfg(windows)]
+pub fn register_embedded_fonts() -> io::Result<()> {
+    Ok(())
+}
+
+/// The terminal font when the configuration names none: the bundled
+/// JetBrains Mono, as ghostty's default.
+#[cfg(unix)]
+pub fn default_family() -> &'static str {
+    crate::theme::FONT_FAMILY
+}
+
+/// The terminal font when the configuration names none: Cascadia Mono,
+/// which comes with Windows Terminal, else Consolas, which comes with
+/// Windows.
+#[cfg(windows)]
+pub fn default_family() -> &'static str {
+    static FAMILY: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| if family_exists("Cascadia Mono") { "Cascadia Mono" } else { "Consolas" })
 }
 
 /// Index of a face of the terminal font: regular, bold, italic, bold italic.
