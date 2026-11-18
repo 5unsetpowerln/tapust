@@ -14,6 +14,7 @@ mod links;
 mod mouse;
 mod notifications;
 mod palette;
+mod profiles;
 mod pty;
 mod renderer;
 mod scroll;
