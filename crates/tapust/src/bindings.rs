@@ -729,7 +729,31 @@ mod tests {
         }
     }
 
+    /// The virtual-key codes Windows gives the writing-system keys
+    /// (Microsoft's Virtual-Key Codes table).
     #[test]
+    fn writing_system_keys_have_windows_virtual_key_codes() {
+        let code = |name: &str, windows| {
+            let (_, physical) = PHYSICAL.iter().find(|(n, _)| *n == name).unwrap();
+            let Evdev(evdev, us) = *physical else { panic!("{name} is not a writing-system key") };
+            keycode(name, evdev, us, windows)
+        };
+        let expected =
+            [("key_q", 0x51), ("key_z", 0x5a), ("digit_1", 0x31), ("semicolon", 0xba), ("slash", 0xbf), ("quote", 0xde)];
+        for (name, vk) in expected {
+            assert_eq!(code(name, true), vk, "{name}");
+        }
+        assert_eq!((code("intl_backslash", true), code("intl_ro", true), code("intl_yen", true)), (0xe2, 0xe2, 0xdc));
+        for (name, physical) in PHYSICAL {
+            if let Evdev(evdev, _) = physical {
+                assert_ne!(code(name, true), 0, "{name}");
+                assert_eq!(code(name, false), evdev + 8, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn writing_system_keys_bind_by_their_keycode() {
         let k = keybinds(&["ctrl+key_q=select_all"]);
         // evdev's KEY_Q (16) is the `a` of an AZERTY layout.
