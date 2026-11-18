@@ -1715,6 +1715,8 @@ impl Window {
             // The surface's widget reaches its own actions, the window's and the application's.
             Run::Action(name) => surface.area.activate_action(name, None).expect("an action of the palette"),
             Run::Focus(id) => self.app.present_surface(id),
+            // Profiles are in the list a new pane shows, not in the palette.
+            Run::Profile(_) => {}
         }
     }
 

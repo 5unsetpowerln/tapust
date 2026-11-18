@@ -15,6 +15,7 @@
 //! starts with the word first, then the word as the starts of title words or
 //! at the start of one, then inside the title, and last in the action.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -40,6 +41,8 @@ pub enum Run {
     Action(&'static str),
     /// ghostty's jump command: presents the surface with this id.
     Focus(u64),
+    /// A profile chosen for a new pane, by its index.
+    Profile(usize),
 }
 
 pub struct Entry {
@@ -345,6 +348,18 @@ pub fn focus(id: u64, title: &str, pwd: Option<&str>) -> Entry {
     }
 }
 
+/// A profile a new pane can start, in the list [`choose`] shows.
+pub fn profile(index: usize, name: &str, command: &str) -> Entry {
+    Entry {
+        title: name.to_owned(),
+        description: command.to_owned(),
+        action: command.to_owned(),
+        accel: String::new(),
+        run: Run::Profile(index),
+        order: index as u64,
+    }
+}
+
 /// A key as a GTK accelerator, named in lowercase after its modifiers:
 /// AdwShortcutLabel shows any letter in uppercase, so Shift tells H from h.
 fn accelerator(mods: M, key: gdk::Key) -> String {
@@ -461,16 +476,37 @@ fn row(entry: &Entry) -> gtk::Box {
 /// and gave the focus back; Up and Down move the selection, which stays on
 /// the best match as the query changes; Escape closes, and ctrl+shift+p
 /// closes it too (ghostty's toggle).
-pub fn present(
+pub fn present(parent: &impl IsA<gtk::Widget>, mut entries: Vec<Entry>, keybinds: Keybinds, run: impl Fn(Run) + 'static) {
+    entries.sort_by(compare);
+    show(parent, entries, keybinds, "Execute a command\u{2026}", 0, run, || {});
+}
+
+/// Presents `profiles` as the palette presents commands, in their order
+/// with the one at `selected` selected, for a new pane: Enter takes the
+/// selected one, and `cancel` runs when the list closes without a choice.
+pub fn choose(
     parent: &impl IsA<gtk::Widget>,
-    mut entries: Vec<Entry>,
+    profiles: Vec<Entry>,
+    selected: usize,
     keybinds: Keybinds,
     run: impl Fn(Run) + 'static,
+    cancel: impl Fn() + 'static,
 ) {
-    entries.sort_by(compare);
+    show(parent, profiles, keybinds, "Choose a profile\u{2026}", selected, run, cancel);
+}
+
+fn show(
+    parent: &impl IsA<gtk::Widget>,
+    entries: Vec<Entry>,
+    keybinds: Keybinds,
+    placeholder: &str,
+    selected: usize,
+    run: impl Fn(Run) + 'static,
+    cancel: impl Fn() + 'static,
+) {
     let entries = Rc::new(entries);
     let search = theme::styled(
-        gtk::SearchEntry::builder().hexpand(true).placeholder_text("Execute a command\u{2026}").build(),
+        gtk::SearchEntry::builder().hexpand(true).placeholder_text(placeholder).build(),
         &["command-palette-search"],
     );
     let header = adw::HeaderBar::builder().title_widget(&search).build();
@@ -508,13 +544,24 @@ pub fn present(
         }
     };
     refresh("");
+    if selected > 0 && (selected as u32) < selection.n_items() {
+        view.scroll_to(selected as u32, gtk::ListScrollFlags::SELECT, None);
+    }
     search.connect_changed(move |search| refresh(&search.text()));
 
+    let chosen = Rc::new(Cell::new(false));
+    let unchosen = chosen.clone();
+    dialog.connect_closed(move |_| {
+        if !unchosen.get() {
+            cancel();
+        }
+    });
     let activate = Rc::new({
         let (selection, dialog) = (selection.clone(), dialog.downgrade());
         move |position: u32| {
             let Some(item) = selection.item(position).and_downcast::<glib::BoxedAnyObject>() else { return };
             let entry = entries[*item.borrow::<usize>()].run;
+            chosen.set(true);
             // ghostty closes first, so that a dialog the entry opens does
             // not stack on the palette; closing focuses the terminal again.
             if let Some(dialog) = dialog.upgrade() {
