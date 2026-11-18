@@ -31,6 +31,7 @@ use crate::font;
 use crate::input;
 use crate::notifications;
 use crate::palette::{self, Run};
+use crate::profiles::{self, Profile, Start};
 use crate::pty::{ChildExit, PaneIo, Program, Pty};
 use crate::surface::{self, Event, Surface};
 use crate::theme;
@@ -47,8 +48,14 @@ struct Pane {
     io: Option<PaneIo<term::Terminal>>,
     /// The directory the shell starts in.
     cwd: PathBuf,
-    /// What the pane runs instead of the configured command (`-e`).
-    program: Option<Vec<OsString>>,
+    /// What the pane runs instead of the configured command: `-e`'s
+    /// program or the chosen profile's.
+    program: Option<Program>,
+    /// The profile list is open for the pane, which starts its program once
+    /// one is chosen.
+    choosing: bool,
+    /// The grid GTK gave the pane while its profile was being chosen.
+    size: Option<(u16, u16, (u32, u32))>,
     /// The terminal title (OSC 0/2) last seen; empty until the program sets one.
     title: String,
     /// ghostty's surface title override (Change Terminal Title).
@@ -881,6 +888,16 @@ impl App {
     /// What a new pane takes from the pane it was made from, in whichever
     /// window that is: the font size, and with `inherit_cwd` the directory
     /// of its foreground process; else the configured ones.
+    /// The directory `parent`'s program reported last (OSC 7), as written:
+    /// a Linux directory for a WSL profile.
+    fn reported_dir(&self, parent: Option<PaneId>) -> Option<String> {
+        let parent = parent?;
+        let window = self.owner(parent)?;
+        let st = window.state.borrow();
+        let io = st.panes.get(&parent)?.io.as_ref()?;
+        io.shared.term.lock().reported_cwd().map(str::to_owned)
+    }
+
     fn origin(&self, parent: Option<PaneId>, inherit_cwd: bool) -> (f32, PathBuf) {
         let window = parent.and_then(|p| self.owner(p));
         let st = window.as_ref().map(|w| w.state.borrow());
@@ -1720,6 +1737,36 @@ impl Window {
         }
     }
 
+    /// Lists `profiles` for the new pane `pane`, with the default selected:
+    /// the chosen one's program starts, in `dir` for a WSL profile, and
+    /// closing the list without a choice closes the pane.
+    fn choose_profile(self: &Rc<Self>, pane: PaneId, profiles: Vec<Profile>, default: usize, dir: Option<String>) {
+        let entries = profiles.iter().enumerate().map(|(i, p)| palette::profile(i, &p.name, &p.command_line())).collect();
+        let (weak, closing) = (Rc::downgrade(self), Rc::downgrade(self));
+        let chosen = move |run| {
+            if let (Some(win), Run::Profile(i)) = (weak.upgrade(), run) {
+                win.profile_chosen(pane, profiles[i].program_in(dir.as_deref()));
+            }
+        };
+        let cancel = move || {
+            if let Some(win) = closing.upgrade() {
+                win.close_pane(pane);
+            }
+        };
+        palette::choose(&self.window, entries, default, self.app.config().keybind.clone(), chosen, cancel);
+    }
+
+    fn profile_chosen(self: &Rc<Self>, pane: PaneId, program: Program) {
+        let mut st = self.state.borrow_mut();
+        let st = &mut *st;
+        let Some(p) = st.panes.get_mut(&pane) else { return };
+        p.program = Some(program);
+        p.choosing = false;
+        if let Some((cols, rows, cell)) = p.size.take() {
+            self.spawn(st, pane, cols, rows, cell);
+        }
+    }
+
     /// `repeat` is an automatic repeat of a key held down.
     fn send_key(self: &Rc<Self>, pane: PaneId, key: mux::Key, text: Option<String>, repeat: bool) {
         // Any key the terminal uses stops the bell (ghostty's keyEvent).
@@ -1792,9 +1839,13 @@ impl Window {
     /// pixel cells.
     fn spawn(&self, st: &mut State, pane: PaneId, cols: u16, rows: u16, cell: (u32, u32)) {
         let Some(p) = st.panes.get_mut(&pane) else { return };
+        if p.choosing {
+            p.size = Some((cols, rows, cell));
+            return;
+        }
         let config = self.app.config();
         let program = match (p.program.take(), &config.command) {
-            (Some(argv), _) => Program::Argv(argv),
+            (Some(program), _) => program,
             (None, None) => Program::LoginShell,
             (None, Some(ConfigCommand::Shell(line))) => Program::ShellCommand(line.clone()),
             (None, Some(ConfigCommand::Direct(words))) => {
@@ -2003,7 +2054,17 @@ impl Window {
                     let handler: crate::surface::Handler =
                         Rc::new(move |event| weak.upgrade().is_some_and(|app| app.handle(pane, event)));
                     let surface = Surface::new(pane, self.app.config(), points, handler);
-                    let program = self.app.command.take();
+                    let mut program = self.app.command.take().map(Program::Argv);
+                    let mut choice = None;
+                    if program.is_none() {
+                        let (profiles, default) = profiles::profiles(&self.app.config());
+                        let dir = if inherit_cwd { self.app.reported_dir(parent) } else { None };
+                        match profiles::start(profiles.len(), default, parent.is_none()) {
+                            Start::Configured => {}
+                            Start::Profile(i) => program = Some(profiles[i].program_in(dir.as_deref())),
+                            Start::Choice => choice = Some((profiles, default, dir)),
+                        }
+                    }
                     self.state.borrow_mut().panes.insert(
                         pane,
                         Pane {
@@ -2011,12 +2072,17 @@ impl Window {
                             io: None,
                             cwd,
                             program,
+                            choosing: choice.is_some(),
+                            size: None,
                             title: String::new(),
                             title_override: None,
                             pwd: None,
                             child_exited: false,
                         },
                     );
+                    if let Some((profiles, default, dir)) = choice {
+                        self.choose_profile(pane, profiles, default, dir);
+                    }
                 }
                 Effect::Destroy { pane } => {
                     self.app.owners.borrow_mut().remove(&pane);
