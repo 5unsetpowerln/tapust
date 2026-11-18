@@ -2309,12 +2309,14 @@ mod tests {
     /// The panes of a tab selected again draw their content, also the one
     /// moved into a split, whose GL area was realized again.
     #[test]
+    #[cfg(target_os = "linux")]
     #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway")]
     fn panes_of_a_tab_selected_again_draw_their_content() {
         crate::headless::run("surface::tests::tabs_in_sway");
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     #[ignore = "run in a headless sway by panes_of_a_tab_selected_again_draw_their_content"]
     fn tabs_in_sway() {
         use crate::headless::{settle, wait_until};
@@ -2378,12 +2380,14 @@ mod tests {
     /// A pane shown again draws itself even when it does not get the focus,
     /// as the panes beside the active one in a tab that gets selected.
     #[test]
+    #[cfg(target_os = "linux")]
     #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway")]
     fn a_pane_shown_again_draws_itself() {
         crate::headless::run("surface::tests::shown_again_in_sway");
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     #[ignore = "run in a headless sway by a_pane_shown_again_draws_itself"]
     fn shown_again_in_sway() {
         use crate::headless::{settle, wait_until};

@@ -7,7 +7,7 @@ mod font;
 mod frame;
 mod gl;
 mod gui;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod headless;
 mod input;
 mod links;
