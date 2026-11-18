@@ -1,12 +1,27 @@
-//! OpenGL function loading for GTK's GL contexts, which are EGL contexts on
-//! Wayland.
+//! OpenGL function loading for GTK's GL contexts: EGL contexts on Wayland,
+//! WGL contexts on Windows.
 
-use std::ffi::{CString, c_char, c_void};
-use std::sync::OnceLock;
+use std::ffi::{CStr, CString, c_void};
 
-type GetProcAddress = unsafe extern "C" fn(*const c_char) -> *const c_void;
+/// A glow context for the GL context that is current (GTK makes a GLArea's
+/// context current before its realize and render handlers).
+pub fn context() -> glow::Context {
+    // SAFETY: the loader returns function pointers of the current context.
+    unsafe {
+        glow::Context::from_loader_function(|name| {
+            let name = CString::new(name).expect("GL function name");
+            proc_address(&name)
+        })
+    }
+}
 
-fn egl_get_proc_address() -> GetProcAddress {
+/// The function `name` from eglGetProcAddress, which GTK has loaded.
+#[cfg(unix)]
+fn proc_address(name: &CStr) -> *const c_void {
+    use std::ffi::c_char;
+    use std::sync::OnceLock;
+
+    type GetProcAddress = unsafe extern "C" fn(*const c_char) -> *const c_void;
     static PROC: OnceLock<usize> = OnceLock::new();
     let address = *PROC.get_or_init(|| {
         // SAFETY: dlopen and dlsym with valid C strings; GTK has already
@@ -20,18 +35,28 @@ fn egl_get_proc_address() -> GetProcAddress {
         }
     });
     // SAFETY: the symbol is eglGetProcAddress, which has this signature.
-    unsafe { std::mem::transmute::<usize, GetProcAddress>(address) }
+    let get = unsafe { std::mem::transmute::<usize, GetProcAddress>(address) };
+    // SAFETY: a NUL-terminated name.
+    unsafe { get(name.as_ptr()) }
 }
 
-/// A glow context for the GL context that is current (GTK makes a GLArea's
-/// context current before its realize and render handlers).
-pub fn context() -> glow::Context {
-    let get = egl_get_proc_address();
-    // SAFETY: the loader returns function pointers of the current context.
+/// The function `name` from wglGetProcAddress, which has the functions past
+/// OpenGL 1.1, else from opengl32.dll, which exports the 1.1 ones.
+#[cfg(windows)]
+fn proc_address(name: &CStr) -> *const c_void {
+    use windows_sys::Win32::Graphics::OpenGL::wglGetProcAddress;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    let name = name.as_ptr().cast::<u8>();
+    // SAFETY: a NUL-terminated name, with GTK's WGL context current.
+    let address = unsafe { wglGetProcAddress(name) }.map_or(0, |f| f as usize);
+    // For a function it does not have, wglGetProcAddress may answer 1, 2, 3 or -1.
+    if !matches!(address, 0..=3 | usize::MAX) {
+        return address as *const c_void;
+    }
+    // SAFETY: GTK has loaded opengl32.dll; the names are NUL-terminated.
     unsafe {
-        glow::Context::from_loader_function(|name| {
-            let name = CString::new(name).expect("GL function name");
-            get(name.as_ptr())
-        })
+        let module = GetModuleHandleA(c"opengl32.dll".as_ptr().cast());
+        GetProcAddress(module, name).map_or(std::ptr::null(), |f| f as *const c_void)
     }
 }
