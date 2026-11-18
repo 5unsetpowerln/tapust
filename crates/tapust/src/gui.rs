@@ -3113,6 +3113,89 @@ mod tests {
     use super::{Config, Server, apply_tmux_options, encode_paste};
     use mux::CopyAction;
 
+    /// With two profiles the first pane starts the default, and a split asks
+    /// which one to start: the chosen profile's program runs in the new
+    /// pane, and closing the list without a choice closes the pane.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+    fn a_split_starts_the_chosen_profile() {
+        crate::headless::run("gui::tests::profiles_in_sway");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "run in a headless sway by a_split_starts_the_chosen_profile"]
+    fn profiles_in_sway() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use adw::prelude::*;
+        use gtk::gio;
+
+        use super::{App, Command, PaneId, Window};
+        use crate::headless::wait_until;
+
+        // The headless sway's child has an empty configuration directory.
+        let dir = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory"));
+        std::fs::create_dir_all(dir.join("tapust")).unwrap();
+        let config = "profile = alpha = echo ALPHA-PROFILE; exec sleep 600\n\
+                      profile = beta = echo BETA-PROFILE; exec sleep 600\n";
+        std::fs::write(dir.join("tapust/config"), config).unwrap();
+        crate::font::register_embedded_fonts().unwrap();
+        let application =
+            adw::Application::builder().application_id("dev.tapust.test").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        application.register(None::<&gio::Cancellable>).expect("the application registered");
+        let built: Rc<RefCell<Option<Rc<App>>>> = Rc::default();
+        let slot = built.clone();
+        application.connect_activate(move |application| *slot.borrow_mut() = Some(App::build(application, None)));
+        application.activate();
+        let app = built.borrow().clone().expect("the application built");
+        wait_until("a window", || !app.windows().is_empty());
+        let win: Rc<Window> = app.windows()[0].clone();
+
+        let panes = |win: &Window| -> Vec<PaneId> { win.state.borrow().panes.keys().copied().collect() };
+        let text = |win: &Window, pane: PaneId| -> String {
+            let st = win.state.borrow();
+            let Some(io) = st.panes.get(&pane).and_then(|p| p.io.as_ref()) else { return String::new() };
+            let term = io.shared.term.lock();
+            (0..term.rows()).flat_map(|y| term.row(y).iter().filter_map(|c| c.char()).chain(['\n'])).collect()
+        };
+        let first = panes(&win)[0];
+        wait_until("the default profile", || text(&win, first).contains("ALPHA-PROFILE"));
+
+        let search_of = |dialog: &adw::Dialog| {
+            fn find(widget: &gtk::Widget) -> Option<gtk::SearchEntry> {
+                if let Some(entry) = widget.downcast_ref::<gtk::SearchEntry>() {
+                    return Some(entry.clone());
+                }
+                let mut child = widget.first_child();
+                while let Some(c) = child {
+                    if let Some(entry) = find(&c) {
+                        return Some(entry);
+                    }
+                    child = c.next_sibling();
+                }
+                None
+            }
+            find(dialog.upcast_ref()).expect("the profile list's search entry")
+        };
+        let split = || {
+            win.command(Command::SplitWindow { horizontal: true, before: false, full: false, cwd_of_active: true });
+            wait_until("the profile list", || win.window.visible_dialog().is_some());
+            win.window.visible_dialog().unwrap()
+        };
+        let search = search_of(&split());
+        search.set_text("beta");
+        search.emit_by_name::<()>("activate", &[]);
+        let second = *panes(&win).iter().find(|&&p| p != first).expect("the split's pane");
+        wait_until("the chosen profile", || text(&win, second).contains("BETA-PROFILE"));
+
+        split().close();
+        wait_until("the pane closed", || panes(&win).len() == 2);
+        assert!(text(&win, first).contains("ALPHA-PROFILE") && text(&win, second).contains("BETA-PROFILE"));
+    }
+
     #[test]
     fn the_configuration_sets_the_copy_action() {
         let server = Server::new();
