@@ -8,12 +8,12 @@
 //! is parsing. It also watches the child process, as ghostty does, and
 //! reports its exit once the output read so far is parsed.
 //!
-//! The PTY and the I/O thread are the platform's (`unix`); this module holds
+//! The PTY and the I/O thread are the platform's (`unix`, `windows`); this module holds
 //! what the rest of tapust sees of them.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -25,6 +25,12 @@ use parking_lot::Mutex;
 mod unix;
 #[cfg(unix)]
 use unix as sys;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as sys;
+#[cfg(any(windows, test))]
+mod winargs;
 
 pub use sys::Pty;
 
@@ -116,6 +122,7 @@ pub enum Program {
 }
 
 /// tmux 3.6 `parse_window_name`.
+#[cfg(any(unix, test))]
 pub fn parse_window_name(input: &str) -> String {
     let mut name = input.strip_prefix('"').unwrap_or(input);
     name = &name[..name.find('"').unwrap_or(name.len())];
@@ -129,7 +136,7 @@ pub fn parse_window_name(input: &str) -> String {
         name = &name[..name.len() - last.len_utf8()];
     }
     if name.starts_with('/') {
-        name = Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or(name);
+        name = std::path::Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or(name);
     }
     name.to_owned()
 }
