@@ -103,6 +103,37 @@ enum Physical {
     Evdev(u32, char),
 }
 
+/// The GDK keycode of the writing-system key `name`: on Linux evdev's code
+/// plus 8, on `windows` the virtual-key code GDK gives (the message's
+/// wParam), which Windows assigns letters and digits by the character the
+/// layout puts on the key, and the other keys one by one.
+fn keycode(name: &str, evdev: u32, us: char, windows: bool) -> u32 {
+    if !windows {
+        return evdev + 8;
+    }
+    match (name, us) {
+        // VK_OEM_102, the key next to the left Shift; VK_OEM_5.
+        ("intl_backslash" | "intl_ro", _) => 0xe2,
+        ("intl_yen", _) => 0xdc,
+        (_, 'a'..='z') => us.to_ascii_uppercase() as u32,
+        (_, '0'..='9') => us as u32,
+        // VK_OEM_1, VK_OEM_PLUS, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+        // VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7.
+        (_, ';') => 0xba,
+        (_, '=') => 0xbb,
+        (_, ',') => 0xbc,
+        (_, '-') => 0xbd,
+        (_, '.') => 0xbe,
+        (_, '/') => 0xbf,
+        (_, '`') => 0xc0,
+        (_, '[') => 0xdb,
+        (_, '\\') => 0xdc,
+        (_, ']') => 0xdd,
+        (_, '\'') => 0xde,
+        _ => 0,
+    }
+}
+
 /// ghostty's physical keys (input/key.zig, W3C code names in snake case)
 /// that a GDK key press can be told to be.
 #[rustfmt::skip]
@@ -424,8 +455,7 @@ impl Keybinds {
             t.mods == held
                 && matches!(t.key, TriggerKey::Physical(i) if match PHYSICAL[i].1 {
                     Keyvals(keys) => keys.contains(&press.keyval),
-                    // GDK's keycodes on Linux are evdev's plus 8.
-                    Evdev(code, _) => press.keycode == code + 8,
+                    Evdev(code, us) => press.keycode == keycode(PHYSICAL[i].0, code, us, cfg!(windows)),
                 })
         };
         let typed = press.keyval.to_unicode().filter(|c| !c.is_control());
