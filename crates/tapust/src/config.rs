@@ -1411,6 +1411,26 @@ mod tests {
     }
 
     #[test]
+    fn profiles_repeat_in_order_and_reset() {
+        let shell = |line: &str| Command::Shell(line.to_owned());
+        let c = ok("profile = PowerShell = pwsh -NoLogo\nprofile = Ubuntu = direct:wsl.exe -d Ubuntu\ndefault-profile = Ubuntu");
+        let expected = [
+            Profile { name: "PowerShell".into(), command: shell("pwsh -NoLogo") },
+            Profile { name: "Ubuntu".into(), command: Command::Direct(vec!["wsl.exe".into(), "-d".into(), "Ubuntu".into()]) },
+        ];
+        assert_eq!(c.profiles, expected);
+        assert_eq!(c.default_profile.as_deref(), Some("Ubuntu"));
+        // A name set again keeps its place; `=` may appear in the command.
+        let c = ok("profile = a = x\nprofile = b = y\nprofile = a = env A=1 x");
+        assert_eq!(c.profiles, [Profile { name: "a".into(), command: shell("env A=1 x") }, Profile { name: "b".into(), command: shell("y") }]);
+        assert_eq!(ok("profile = a = x\nprofile =").profiles, []);
+        assert_eq!(ok("default-profile = a\ndefault-profile =").default_profile, None);
+        for bad in ["profile = no command", "profile = = x", "profile = a ="] {
+            assert_eq!(errors(bad).len(), 1, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn commands_as_ghostty_takes_them() {
         let shell = |line: &str| Some(Command::Shell(line.to_owned()));
         assert_eq!(ok("command = fish -l").command, shell("fish -l"));
