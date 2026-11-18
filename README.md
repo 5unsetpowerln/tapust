@@ -18,6 +18,7 @@ On Windows (10 1809 or later, for ConPTY), from MSYS2's UCRT64 environment:
 - `mingw-w64-ucrt-x86_64-gtk4`
 - `mingw-w64-ucrt-x86_64-libadwaita`
 - `mingw-w64-ucrt-x86_64-pkgconf`
+- `mingw-w64-ucrt-x86_64-gcc`, which links and builds Oniguruma
 - Rust's `x86_64-pc-windows-gnu` target
 
 The tests also run `/bin/sh`, `bash`, `fish`, `tmux` (3.6), `timeout`,
