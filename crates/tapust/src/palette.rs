@@ -610,6 +610,78 @@ fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The profile list opens with the default selected; Enter takes the
+    /// selected profile, a query selects the best match, and closing
+    /// without a choice cancels.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway")]
+    fn the_profile_list_takes_the_default_a_match_or_nothing() {
+        crate::headless::run("palette::tests::profile_list_in_sway");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "run in a headless sway by the_profile_list_takes_the_default_a_match_or_nothing"]
+    fn profile_list_in_sway() {
+        use std::cell::RefCell;
+
+        use crate::headless::wait_until;
+        gtk::init().expect("GTK in the headless sway");
+        adw::init().expect("libadwaita");
+        let window = adw::ApplicationWindow::builder().default_width(800).default_height(600).build();
+        window.present();
+        let entries = || {
+            [("PowerShell", "pwsh"), ("Command Prompt", "cmd.exe"), ("Debian", "wsl.exe -d Debian")]
+                .iter()
+                .enumerate()
+                .map(|(i, (name, command))| profile(i, name, command))
+                .collect()
+        };
+        let search_of = |dialog: &adw::Dialog| {
+            fn find(widget: &gtk::Widget) -> Option<gtk::SearchEntry> {
+                if let Some(entry) = widget.downcast_ref::<gtk::SearchEntry>() {
+                    return Some(entry.clone());
+                }
+                let mut child = widget.first_child();
+                while let Some(c) = child {
+                    if let Some(entry) = find(&c) {
+                        return Some(entry);
+                    }
+                    child = c.next_sibling();
+                }
+                None
+            }
+            find(dialog.upcast_ref()).expect("the list's search entry")
+        };
+        let outcome: Rc<RefCell<Vec<Option<Run>>>> = Rc::default();
+        let open = |selected| {
+            let (chosen, cancelled) = (outcome.clone(), outcome.clone());
+            choose(&window, entries(), selected, Keybinds::default(), move |run| chosen.borrow_mut().push(Some(run)), move || cancelled.borrow_mut().push(None));
+            wait_until("the list", || window.visible_dialog().is_some());
+            window.visible_dialog().unwrap()
+        };
+        // Enter takes the default, which the list opens with.
+        let dialog = open(2);
+        search_of(&dialog).emit_by_name::<()>("activate", &[]);
+        wait_until("the default", || !outcome.borrow().is_empty());
+        assert_eq!(outcome.borrow_mut().pop(), Some(Some(Run::Profile(2))));
+        wait_until("the list closed", || window.visible_dialog().is_none());
+        // A query selects its best match.
+        let dialog = open(2);
+        let search = search_of(&dialog);
+        search.set_text("comm");
+        search.emit_by_name::<()>("activate", &[]);
+        wait_until("the match", || !outcome.borrow().is_empty());
+        assert_eq!(outcome.borrow_mut().pop(), Some(Some(Run::Profile(1))));
+        wait_until("the list closed", || window.visible_dialog().is_none());
+        // Closing without a choice cancels, once.
+        let dialog = open(0);
+        dialog.close();
+        wait_until("the cancel", || !outcome.borrow().is_empty());
+        assert_eq!(outcome.borrow_mut().drain(..).collect::<Vec<_>>(), [None]);
+    }
     use mux::{KeyCode, Mods};
 
     fn commands() -> Vec<Entry> {
