@@ -3510,7 +3510,7 @@ mod tests {
     fn profiles_in_sway() {
         use adw::prelude::*;
 
-        use super::{Command, PaneId, Window};
+        use super::{Command, PaneId, Place, Run, Window};
         use crate::headless::wait_until;
 
         let config = "profile = alpha = echo ALPHA-PROFILE; exec sleep 600\n\
@@ -3557,6 +3557,22 @@ mod tests {
         split().close();
         wait_until("the pane closed", || panes(&win).len() == 2);
         assert!(text(&win, first).contains("ALPHA-PROFILE") && text(&win, second).contains("BETA-PROFILE"));
+
+        // The palette's Split Right for a profile starts it without the list.
+        win.run_entry(second, Run::NewPane { profile: 1, place: Place::Right });
+        assert!(win.window.visible_dialog().is_none());
+        let third = *panes(&win).iter().find(|&&p| p != first && p != second).expect("the palette's pane");
+        wait_until("the palette's profile", || text(&win, third).contains("BETA-PROFILE"));
+
+        // The new tab menu lists both, the default in bold, and starts the
+        // chosen one in a new tab.
+        let label = |i| win.profile_menu.item_attribute_value(i, "label", None).and_then(|v| v.get::<String>());
+        assert_eq!((label(0), label(1)), (Some("<b>alpha</b>".to_owned()), Some("beta".to_owned())));
+        gtk::gio::prelude::ActionGroupExt::activate_action(&win.window, "new-tab-profile", Some(&1u64.to_variant()));
+        assert!(win.window.visible_dialog().is_none());
+        let fourth = *panes(&win).iter().find(|&&p| ![first, second, third].contains(&p)).expect("the menu's tab");
+        wait_until("the menu's profile", || text(&win, fourth).contains("BETA-PROFILE"));
+        assert_eq!(win.tab_view.n_pages(), 2);
     }
 
     #[test]

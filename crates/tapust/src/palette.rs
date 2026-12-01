@@ -746,8 +746,43 @@ mod tests {
         dialog.close();
         wait_until("the cancel", || !outcome.borrow().is_empty());
         assert_eq!(outcome.borrow_mut().drain(..).collect::<Vec<_>>(), [None]);
+        wait_until("the list closed", || window.visible_dialog().is_none());
+        // Ctrl and a number take the profile with that number.
+        use glib::translate::IntoGlib;
+        let dialog = open(0);
+        let search = search_of(&dialog);
+        let controllers = search.observe_controllers();
+        let keys = (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i).and_downcast::<gtk::EventControllerKey>())
+            .find(|c| c.propagation_phase() == gtk::PropagationPhase::Capture)
+            .expect("the list's keys");
+        let pressed = keys.emit_by_name::<bool>("key-pressed", &[&K::_2.into_glib(), &0u32, &M::CONTROL_MASK]);
+        assert!(pressed);
+        wait_until("the second", || !outcome.borrow().is_empty());
+        assert_eq!(outcome.borrow_mut().drain(..).collect::<Vec<_>>(), [Some(Run::Profile(1))]);
     }
 
+    /// As Windows Terminal's new tab menu: the first nine profiles show
+    /// their number with Ctrl, and the default is in bold; each profile has
+    /// a new tab and two splits in the palette.
+    #[test]
+    fn profiles_show_their_number_the_default_and_their_new_panes() {
+        let first = profile(0, "PowerShell", "pwsh", true);
+        assert_eq!((first.accel.as_str(), first.emphasized, first.run), ("<Control>1", true, Run::Profile(0)));
+        let tenth = profile(9, "Debian", "wsl.exe -d Debian", false);
+        assert_eq!((tenth.accel.as_str(), tenth.emphasized), ("", false));
+        let titled: Vec<_> = new_pane(2, "Ubuntu", "wsl.exe -d Ubuntu").map(|e| (e.title, e.action, e.run)).into();
+        let place = |place| Run::NewPane { profile: 2, place };
+        let command = "wsl.exe -d Ubuntu".to_owned();
+        assert_eq!(
+            titled,
+            [
+                ("New Tab: Ubuntu".to_owned(), command.clone(), place(Place::Tab)),
+                ("Split Right: Ubuntu".to_owned(), command.clone(), place(Place::Right)),
+                ("Split Down: Ubuntu".to_owned(), command, place(Place::Down)),
+            ]
+        );
+    }
     use mux::{KeyCode, Mods};
 
     fn commands() -> Vec<Entry> {
