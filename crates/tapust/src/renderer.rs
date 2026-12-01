@@ -202,6 +202,7 @@ void main() {
 "#;
 
 /// Compiles the renderer's programs and drops them.
+#[cfg(unix)]
 pub fn warm_up(gl: &glow::Context) {
     for (vs, fs) in [(BG_VS, BG_FS), (FG_VS, FG_FS)] {
         // SAFETY: the context is current.

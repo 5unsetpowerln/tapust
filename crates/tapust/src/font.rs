@@ -215,6 +215,7 @@ thread_local! {
 impl Fonts {
     /// Starts loading a font on another thread, for the `new` that will ask
     /// for it, which then waits for it rather than loading it.
+    #[cfg(unix)]
     pub fn preload(family: &str, points: f32, scale: f64) {
         let key = (family.to_owned(), points.to_bits(), scale.to_bits());
         let family = family.to_owned();
@@ -223,6 +224,11 @@ impl Fonts {
             LOADING.with_borrow_mut(|l| l.push((key, loading)));
         }
     }
+
+    /// DirectWrite's objects stay on the thread that made them, so `new`
+    /// loads the font where it is asked for.
+    #[cfg(windows)]
+    pub fn preload(_: &str, _: f32, _: f64) {}
 
     pub fn new(family: &str, points: f32, scale: f64) -> Result<Fonts, crossfont::Error> {
         let key = (family.to_owned(), points.to_bits(), scale.to_bits());
