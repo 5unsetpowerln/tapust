@@ -1478,6 +1478,7 @@ name = "tapust"
 version = "0.1.0"
 dependencies = [
  "crossfont",
+ "dwrote",
  "gdk4-wayland",
  "glow",
  "gtk4",

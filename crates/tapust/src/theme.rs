@@ -25,8 +25,7 @@ pub fn palette() -> [Rgb; 256] {
     indexed
 }
 
-/// The bundled terminal font, the default where it is registered (Unix).
-#[cfg(unix)]
+/// The bundled terminal font, the default on every system.
 pub const FONT_FAMILY: &str = "JetBrains Mono";
 pub const FONT_POINTS: f32 = 12.0;
 

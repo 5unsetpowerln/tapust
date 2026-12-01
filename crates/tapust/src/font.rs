@@ -19,7 +19,6 @@ use crossfont::{
 
 /// ghostty's default fonts, bundled: JetBrains Mono 2.304 (OFL) and Symbols
 /// Nerd Font 3.4.0 (MIT).
-#[cfg(unix)]
 const EMBEDDED: [(&str, &[u8]); 5] = [
     ("JetBrainsMono-Regular", include_bytes!("../fonts/JetBrainsMono-Regular.ttf")),
     ("JetBrainsMono-Bold", include_bytes!("../fonts/JetBrainsMono-Bold.ttf")),
@@ -126,29 +125,61 @@ pub fn family_exists(name: &str) -> bool {
     rasterizer.load_font(&desc, Size::new(crate::theme::FONT_POINTS)).is_ok()
 }
 
-/// On Windows the bundled fonts are not registered: crossfont's DirectWrite
-/// rasterizer reads the installed fonts only, so the default family is an
-/// installed one ([`default_family`]).
+/// Installs the bundled fonts for this user, as Windows (10 1809 and later)
+/// installs fonts without administrator rights: the files under
+/// %LOCALAPPDATA%\Microsoft\Windows\Fonts and their entries under the
+/// user's Fonts registry key. crossfont's DirectWrite rasterizer reads only
+/// installed fonts, and the bundled JetBrains Mono is the default font as
+/// on Unix, so that the same configuration looks the same. A file's name
+/// carries its size, so that a newer font goes beside one a running tapust
+/// still has open.
 #[cfg(windows)]
 pub fn register_embedded_fonts() -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Graphics::Gdi::AddFontResourceW;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("LOCALAPPDATA is not set"))?;
+    let dir = std::path::Path::new(&local).join(r"Microsoft\Windows\Fonts");
+    std::fs::create_dir_all(&dir)?;
+    let key = wide(r"Software\Microsoft\Windows NT\CurrentVersion\Fonts".as_ref());
+    for (name, data) in EMBEDDED {
+        let path = dir.join(format!("tapust-{name}-{}.ttf", data.len()));
+        if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(data.len() as u64) {
+            std::fs::write(&path, data)?;
+        }
+        let value = wide(format!("{name} (TrueType)").as_ref());
+        let file = wide(path.as_os_str());
+        // SAFETY: NUL-terminated names; the data is the path in UTF-16 with
+        // its NUL, `file.len() * 2` bytes.
+        let status = unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), REG_SZ, file.as_ptr().cast(), (file.len() * 2) as u32)
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        // GDI and Pango have it in this session at once.
+        // SAFETY: a NUL-terminated path.
+        unsafe { AddFontResourceW(file.as_ptr()) };
+    }
+    // DirectWrite's system collection, which crossfont takes as it loads the
+    // first font, now has them.
+    let _ = dwrote::FontCollection::get_system(true);
     Ok(())
 }
 
 /// The terminal font when the configuration names none: the bundled
-/// JetBrains Mono, as ghostty's default.
-#[cfg(unix)]
+/// JetBrains Mono, as ghostty's default, on every system.
 pub fn default_family() -> &'static str {
     crate::theme::FONT_FAMILY
 }
 
-/// The terminal font when the configuration names none: Cascadia Mono,
-/// which comes with Windows Terminal, else Consolas, which comes with
-/// Windows.
+/// The bundled symbols, which DirectWrite's fallback does not take for the
+/// characters the terminal font lacks, as fontconfig's does on Unix.
 #[cfg(windows)]
-pub fn default_family() -> &'static str {
-    static FAMILY: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
-    FAMILY.get_or_init(|| if family_exists("Cascadia Mono") { "Cascadia Mono" } else { "Consolas" })
-}
+const SYMBOLS_FAMILY: &str = "Symbols Nerd Font";
 
 /// Index of a face of the terminal font: regular, bold, italic, bold italic.
 pub type Face = usize;
@@ -182,6 +213,10 @@ pub struct Loaded {
     /// The em size in pixels, as crossfont sets it in FreeType.
     pixels: f64,
     faces: [FontKey; 4],
+    /// The bundled symbols, for what the faces and DirectWrite's fallback
+    /// lack (Windows).
+    #[cfg(windows)]
+    symbols: Option<FontKey>,
     size: Size,
     pub cell_width: u32,
     pub cell_height: u32,
@@ -271,11 +306,17 @@ impl Loaded {
         let underline_thickness = metrics.underline_thickness.round().max(1.0) as i32;
         let underline_y = baseline - metrics.underline_position.round() as i32 - underline_thickness / 2;
         let strike_y = baseline - metrics.strikeout_position.round() as i32;
+        #[cfg(windows)]
+        let symbols = rasterizer
+            .load_font(&FontDesc::new(SYMBOLS_FAMILY, Style::Description { slant: Slant::Normal, weight: Weight::Normal }), size)
+            .ok();
         Ok(Loaded {
             rasterizer: RefCell::new(rasterizer),
             family: family.to_owned(),
             pixels: f64::from(size.as_px()),
             faces: [regular, bold, italic, bold_italic],
+            #[cfg(windows)]
+            symbols,
             size,
             cell_width,
             cell_height,
@@ -290,11 +331,27 @@ impl Loaded {
     /// the replacement glyph.
     pub fn rasterize(&self, ch: char, face: Face) -> Option<Bitmap> {
         let key = GlyphKey { font_key: self.faces[face], character: ch, size: self.size };
-        let glyph = match self.rasterizer.borrow_mut().get_glyph(key) {
-            Ok(glyph) | Err(crossfont::Error::MissingGlyph(glyph)) => glyph,
+        let found = self.rasterizer.borrow_mut().get_glyph(key);
+        let glyph = match found {
+            Ok(glyph) => glyph,
+            Err(crossfont::Error::MissingGlyph(missing)) => self.symbol(ch).unwrap_or(missing),
             Err(_) => return None,
         };
         Some(to_bitmap(glyph))
+    }
+
+    /// `ch` from the bundled symbols, where the system's fallback does not
+    /// reach them.
+    #[cfg(windows)]
+    fn symbol(&self, ch: char) -> Option<RasterizedGlyph> {
+        let key = GlyphKey { font_key: self.symbols?, character: ch, size: self.size };
+        self.rasterizer.borrow_mut().get_glyph(key).ok()
+    }
+
+    /// fontconfig's fallback has the bundled symbols already.
+    #[cfg(unix)]
+    fn symbol(&self, _: char) -> Option<RasterizedGlyph> {
+        None
     }
 }
 
