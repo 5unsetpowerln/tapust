@@ -480,6 +480,63 @@ mod tests {
         assert_eq!(start(3, 2, false), Start::Choice);
     }
 
+    /// Windows Terminal's order: a higher major version first, then fewer
+    /// and lesser flags (a native install before x86's and a preview), then
+    /// the installs of unknown version; the best is plainly "PowerShell".
+    #[test]
+    fn powershell_7s_rank_and_are_named_as_windows_terminal_does() {
+        let at = |major, flags, path: &str| Pwsh { major, flags, path: path.into() };
+        let found = vec![
+            at(0, pwsh::SCOOP, "scoop"),
+            at(7, pwsh::TRADITIONAL | pwsh::PREVIEW, "pf/7-preview"),
+            at(6, pwsh::TRADITIONAL, "pf/6"),
+            at(0, pwsh::STORE, "store"),
+            at(7, pwsh::TRADITIONAL | pwsh::WOW_X86, "x86/7"),
+            at(0, pwsh::DOTNET, "dotnet"),
+            at(7, pwsh::TRADITIONAL, "pf/7"),
+            at(0, pwsh::STORE | pwsh::PREVIEW, "store-preview"),
+        ];
+        let ranked: Vec<(String, String)> =
+            rank_pwsh(found).into_iter().map(|(name, path)| (name, path.display().to_string())).collect();
+        let expected = [
+            ("PowerShell", "pf/7"),
+            ("PowerShell 7 (x86)", "x86/7"),
+            ("PowerShell 7 Preview", "pf/7-preview"),
+            ("PowerShell Core 6", "pf/6"),
+            ("PowerShell (msix)", "store"),
+            ("PowerShell (scoop)", "scoop"),
+            ("PowerShell (dotnet global)", "dotnet"),
+            ("PowerShell Preview (msix)", "store-preview"),
+        ];
+        assert_eq!(ranked, expected.map(|(n, p)| (n.to_owned(), p.to_owned())));
+        assert_eq!(rank_pwsh(Vec::new()), Vec::new());
+    }
+
+    #[test]
+    fn powershell_directories_name_their_version() {
+        assert_eq!(pwsh_version("7"), Some((7, false)));
+        assert_eq!(pwsh_version("7-preview"), Some((7, true)));
+        assert_eq!(pwsh_version("7.4"), Some((7, false)));
+        assert_eq!(pwsh_version("preview"), None);
+    }
+
+    /// The Lxss key's distributions, without the ones not for users.
+    #[test]
+    fn wsl_lists_the_distributions_for_users() {
+        let guid = |n: u8| format!("{{{n:08x}-0000-0000-0000-000000000000}}");
+        let (a, b, c, d, e, f) = (guid(1), guid(2), guid(3), guid(4), guid(5), guid(6));
+        let keys = [
+            (a.as_str(), None, Some("Ubuntu")),
+            ("AppxInstallerCache", None, Some("NotADistribution")),
+            (b.as_str(), Some(1), Some("Modern")),
+            (c.as_str(), Some(0), Some("docker-desktop-data")),
+            (d.as_str(), None, Some("rancher-desktop")),
+            (e.as_str(), None, None),
+            (f.as_str(), Some(0), Some("Debian")),
+        ];
+        assert_eq!(wsl_distributions(keys), ["Ubuntu", "Debian"]);
+    }
+
     #[test]
     fn configured_profiles_keep_their_order_and_the_named_default() {
         let config = |text: &str| {
