@@ -43,6 +43,17 @@ pub enum Run {
     Focus(u64),
     /// A profile chosen for a new pane, by its index.
     Profile(usize),
+    /// A new pane with the profile at this index, as Windows Terminal's
+    /// New tab and Split pane commands have one for each profile.
+    NewPane { profile: usize, place: Place },
+}
+
+/// Where [`Run::NewPane`] puts the pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Tab,
+    Right,
+    Down,
 }
 
 pub struct Entry {
@@ -60,6 +71,8 @@ pub struct Entry {
     /// ghostty's sort_key: jump commands with the same title in the order
     /// their surfaces were made.
     order: u64,
+    /// Shown in bold, as Windows Terminal shows the default profile.
+    emphasized: bool,
 }
 
 enum Source {
@@ -282,7 +295,7 @@ pub fn commands(config: &Config, prefix: Option<mux::Key>) -> Vec<Entry> {
                 }
                 Action(name, action) => (action.to_owned(), String::new(), Run::Action(name)),
             };
-            Entry { title: (*title).to_owned(), description, action, accel, run, order: 0 }
+            Entry { title: (*title).to_owned(), description, action, accel, run, order: 0, emphasized: false }
         })
         .collect()
 }
@@ -345,19 +358,43 @@ pub fn focus(id: u64, title: &str, pwd: Option<&str>) -> Entry {
         accel: String::new(),
         run: Run::Focus(id),
         order: id,
+        emphasized: false,
     }
 }
 
-/// A profile a new pane can start, in the list [`choose`] shows.
-pub fn profile(index: usize, name: &str, command: &str) -> Entry {
+/// A profile a new pane can start, in the list [`choose`] shows: the first
+/// nine with Ctrl and their number, the default in bold, as Windows
+/// Terminal's new tab menu shows its profiles with their keys.
+pub fn profile(index: usize, name: &str, command: &str, default: bool) -> Entry {
     Entry {
         title: name.to_owned(),
         description: command.to_owned(),
         action: command.to_owned(),
-        accel: String::new(),
+        accel: if index < 9 { format!("<Control>{}", index + 1) } else { String::new() },
         run: Run::Profile(index),
         order: index as u64,
+        emphasized: default,
     }
+}
+
+/// The palette's commands for a new pane with the profile at `index`:
+/// Windows Terminal's New tab and Split pane for each profile, as
+/// tapust's tab and its splits to the right and below.
+pub fn new_pane(index: usize, name: &str, command: &str) -> [Entry; 3] {
+    let entry = |title: &str, description: &str, place| Entry {
+        title: format!("{title}: {name}"),
+        description: format!("{description} with the {name} profile."),
+        action: command.to_owned(),
+        accel: String::new(),
+        run: Run::NewPane { profile: index, place },
+        order: index as u64,
+        emphasized: false,
+    };
+    [
+        entry("New Tab", "Open a new tab", Place::Tab),
+        entry("Split Right", "Split the terminal to the right", Place::Right),
+        entry("Split Down", "Split the terminal down", Place::Down),
+    ]
 }
 
 /// A key as a GTK accelerator, named in lowercase after its modifiers:
@@ -460,7 +497,7 @@ fn row(entry: &Entry) -> gtk::Box {
         )
     };
     let text = gtk::Box::builder().orientation(gtk::Orientation::Vertical).hexpand(true).build();
-    text.append(&label(&entry.title, &["title"]));
+    text.append(&label(&entry.title, if entry.emphasized { &["title", "heading"] } else { &["title"] }));
     text.append(&label(&entry.action, &["subtitle", "monospace"]));
     let row = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(10).build();
     row.set_tooltip_text(Some(entry.description.as_str()).filter(|d| !d.is_empty()));
@@ -478,12 +515,13 @@ fn row(entry: &Entry) -> gtk::Box {
 /// closes it too (ghostty's toggle).
 pub fn present(parent: &impl IsA<gtk::Widget>, mut entries: Vec<Entry>, keybinds: Keybinds, run: impl Fn(Run) + 'static) {
     entries.sort_by(compare);
-    show(parent, entries, keybinds, "Execute a command\u{2026}", 0, run, || {});
+    show(parent, entries, keybinds, List::Commands, run, || {});
 }
 
 /// Presents `profiles` as the palette presents commands, in their order
 /// with the one at `selected` selected, for a new pane: Enter takes the
-/// selected one, and `cancel` runs when the list closes without a choice.
+/// selected one, Ctrl and a number from 1 to 9 the profile with that
+/// number, and `cancel` runs when the list closes without a choice.
 pub fn choose(
     parent: &impl IsA<gtk::Widget>,
     profiles: Vec<Entry>,
@@ -492,18 +530,28 @@ pub fn choose(
     run: impl Fn(Run) + 'static,
     cancel: impl Fn() + 'static,
 ) {
-    show(parent, profiles, keybinds, "Choose a profile\u{2026}", selected, run, cancel);
+    show(parent, profiles, keybinds, List::Profiles { selected }, run, cancel);
+}
+
+/// What the list shows: the palette's commands, or profiles for a new pane
+/// with one selected, which Ctrl and their number choose too.
+enum List {
+    Commands,
+    Profiles { selected: usize },
 }
 
 fn show(
     parent: &impl IsA<gtk::Widget>,
     entries: Vec<Entry>,
     keybinds: Keybinds,
-    placeholder: &str,
-    selected: usize,
+    list: List,
     run: impl Fn(Run) + 'static,
     cancel: impl Fn() + 'static,
 ) {
+    let (placeholder, selected, numbered) = match list {
+        List::Commands => ("Execute a command\u{2026}", 0, false),
+        List::Profiles { selected } => ("Choose a profile\u{2026}", selected, true),
+    };
     let entries = Rc::new(entries);
     let search = theme::styled(
         gtk::SearchEntry::builder().hexpand(true).placeholder_text(placeholder).build(),
@@ -556,11 +604,10 @@ fn show(
             cancel();
         }
     });
-    let activate = Rc::new({
-        let (selection, dialog) = (selection.clone(), dialog.downgrade());
-        move |position: u32| {
-            let Some(item) = selection.item(position).and_downcast::<glib::BoxedAnyObject>() else { return };
-            let entry = entries[*item.borrow::<usize>()].run;
+    let pick = Rc::new({
+        let dialog = dialog.downgrade();
+        move |index: usize| {
+            let Some(entry) = entries.get(index).map(|e| e.run) else { return };
             chosen.set(true);
             // ghostty closes first, so that a dialog the entry opens does
             // not stack on the palette; closing focuses the terminal again.
@@ -568,6 +615,14 @@ fn show(
                 dialog.close();
             }
             run(entry);
+        }
+    });
+    let activate = Rc::new({
+        let (selection, pick) = (selection.clone(), pick.clone());
+        move |position: u32| {
+            let Some(item) = selection.item(position).and_downcast::<glib::BoxedAnyObject>() else { return };
+            let index = *item.borrow::<usize>();
+            pick(index);
         }
     });
     let on_row = activate.clone();
@@ -588,6 +643,16 @@ fn show(
             if let Some(dialog) = weak.upgrade() {
                 dialog.close();
             }
+            return glib::Propagation::Stop;
+        }
+        // Ctrl and a number take the entry with that number, whatever the
+        // query shows.
+        let modifiers = state & (M::CONTROL_MASK | M::SHIFT_MASK | M::ALT_MASK | M::SUPER_MASK);
+        if let Some(n) = keyval.to_unicode().and_then(|c| c.to_digit(10)).filter(|n| (1..=9).contains(n))
+            && numbered
+            && modifiers == M::CONTROL_MASK
+        {
+            pick(n as usize - 1);
             return glib::Propagation::Stop;
         }
         let step = match keyval {
@@ -636,7 +701,7 @@ mod tests {
             [("PowerShell", "pwsh"), ("Command Prompt", "cmd.exe"), ("Debian", "wsl.exe -d Debian")]
                 .iter()
                 .enumerate()
-                .map(|(i, (name, command))| profile(i, name, command))
+                .map(|(i, (name, command))| profile(i, name, command, i == 0))
                 .collect()
         };
         let search_of = |dialog: &adw::Dialog| {
@@ -682,6 +747,7 @@ mod tests {
         wait_until("the cancel", || !outcome.borrow().is_empty());
         assert_eq!(outcome.borrow_mut().drain(..).collect::<Vec<_>>(), [None]);
     }
+
     use mux::{KeyCode, Mods};
 
     fn commands() -> Vec<Entry> {

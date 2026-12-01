@@ -32,7 +32,7 @@ use crate::control;
 use crate::input;
 use crate::layout::{Layout, Tree};
 use crate::notifications;
-use crate::palette::{self, Run};
+use crate::palette::{self, Place, Run};
 use crate::profiles::{self, Profile, Start};
 use crate::pty::{ChildExit, PaneIo, Program, Pty};
 use crate::stylesheet::Stylesheet;
@@ -169,6 +169,11 @@ struct Window {
     session_ended: Cell<bool>,
     /// The window is going away: GTK no longer shows the model in it.
     closing: Cell<bool>,
+    /// The profile the next pane starts, chosen before it was made (the
+    /// new tab menu, the palette), instead of the list.
+    next_profile: Cell<Option<usize>>,
+    /// The new tab menu's profiles, shared by its buttons.
+    profile_menu: gio::Menu,
 }
 
 /// ghostty's SplitTreeSplit: Adw.Bin > Adw.Bin > GtkPaned, keeping the
@@ -415,23 +420,56 @@ fn menu_item(menu: &gio::Menu, label: &str, action: &str) {
 }
 
 /// ghostty's split_menu.
-fn split_menu() -> gio::Menu {
+/// The New Tab button's menu: ghostty's splits, and below them the
+/// profiles a new tab can start, as Windows Terminal's new tab menu lists
+/// them.
+fn split_menu(profiles: &gio::Menu) -> gio::Menu {
+    let splits = gio::Menu::new();
+    menu_item(&splits, "Split Up", "win.split-up");
+    menu_item(&splits, "Split Down", "win.split-down");
+    menu_item(&splits, "Split Left", "win.split-left");
+    menu_item(&splits, "Split Right", "win.split-right");
     let menu = gio::Menu::new();
-    menu_item(&menu, "Split Up", "win.split-up");
-    menu_item(&menu, "Split Down", "win.split-down");
-    menu_item(&menu, "Split Left", "win.split-left");
-    menu_item(&menu, "Split Right", "win.split-right");
+    menu.append_section(None, &splits);
+    menu.append_section(Some("New Tab"), profiles);
     menu
+}
+
+/// The new tab menu's items for `profiles`, each starting a new tab with
+/// its profile, the default in bold (Windows Terminal's
+/// _CreateNewTabFlyoutProfile); none for fewer than two profiles, which
+/// leave nothing to choose.
+fn fill_profile_menu(menu: &gio::Menu, profiles: &[Profile], default: usize) {
+    menu.remove_all();
+    if profiles.len() < 2 {
+        return;
+    }
+    for (i, profile) in profiles.iter().enumerate() {
+        let item = if i == default {
+            let item = gio::MenuItem::new(Some(&format!("<b>{}</b>", glib::markup_escape_text(&profile.name))), None);
+            // GtkPopoverMenu takes the attribute's presence, as a string.
+            item.set_attribute_value("use-markup", Some(&"true".to_variant()));
+            item
+        } else {
+            gio::MenuItem::new(Some(&profile.name), None)
+        };
+        item.set_action_and_target_value(Some("win.new-tab-profile"), Some(&(i as u64).to_variant()));
+        menu.append_item(&item);
+    }
 }
 
 /// ghostty's header bar buttons: New Tab with the split menu, View Open
 /// Tabs and the main menu; `flat` in the tab bar.
-fn header_buttons(overview: &adw::TabOverview, flat: bool) -> (adw::SplitButton, gtk::ToggleButton, gtk::MenuButton) {
+fn header_buttons(
+    overview: &adw::TabOverview,
+    flat: bool,
+    profiles: &gio::Menu,
+) -> (adw::SplitButton, gtk::ToggleButton, gtk::MenuButton) {
     let new_tab = adw::SplitButton::builder()
         .icon_name("tab-new-symbolic")
         .tooltip_text("New Tab")
-        .dropdown_tooltip("New Split")
-        .menu_model(&split_menu())
+        .dropdown_tooltip("New Split or Tab")
+        .menu_model(&split_menu(profiles))
         .can_focus(false)
         .focus_on_click(false)
         .build();
@@ -719,6 +757,7 @@ impl App {
         let keys = self.server.mode_keys();
         for window in self.windows() {
             window.sync_appearance();
+            window.refresh_profile_menu();
             window.queue_reconcile();
             let surfaces: Vec<Rc<Surface>> = window.state.borrow().panes.values().map(|p| p.surface.clone()).collect();
             for surface in surfaces {
@@ -1126,7 +1165,8 @@ impl Window {
         let title = adw::WindowTitle::new("tapust", "");
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         let overview = adw::TabOverview::builder().view(&tab_view).enable_new_tab(true).build();
-        let (new_tab, overview_toggle, menu) = header_buttons(&overview, false);
+        let profile_menu = gio::Menu::new();
+        let (new_tab, overview_toggle, menu) = header_buttons(&overview, false, &profile_menu);
         header.pack_start(&new_tab);
         let end = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         end.append(&overview_toggle);
@@ -1136,7 +1176,7 @@ impl Window {
         // ghostty's tab bar, which takes the header bar's place with
         // gtk-titlebar-style = tabs: its buttons, flat, and the window's.
         let tab_bar = adw::TabBar::builder().view(&tab_view).autohide(true).expand_tabs(true).build();
-        let (tab_new_tab, tab_overview_toggle, tab_menu) = header_buttons(&overview, true);
+        let (tab_new_tab, tab_overview_toggle, tab_menu) = header_buttons(&overview, true, &profile_menu);
         let start = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         start.append(&gtk::WindowControls::new(gtk::PackType::Start));
         start.append(&tab_new_tab);
@@ -1201,6 +1241,8 @@ impl Window {
             overview_focus: RefCell::new(None),
             session_ended: Cell::new(false),
             closing: Cell::new(false),
+            next_profile: Cell::new(None),
+            profile_menu,
         });
 
         // A key released while the window is not active ends its repeats too.
@@ -1240,6 +1282,7 @@ impl Window {
         let weak = Rc::downgrade(&win);
         win.window.connect_close_request(move |_| weak.upgrade().map_or(glib::Propagation::Proceed, |win| win.close_request()));
         win.add_actions();
+        win.refresh_profile_menu();
         win.start_timers();
         win
     }
@@ -1299,6 +1342,21 @@ impl Window {
                 TabsLocation::Bottom => self.toolbar.add_bottom_bar(&self.tab_bar),
             }
         }
+    }
+
+    /// Makes a pane with `make`, which starts the profile at `profile`
+    /// rather than asking for one.
+    fn new_pane_with(self: &Rc<Self>, profile: usize, make: impl FnOnce(&Rc<Self>)) {
+        self.next_profile.set(Some(profile));
+        make(self);
+        // A command that made no pane leaves no profile for a later one.
+        self.next_profile.set(None);
+    }
+
+    /// The new tab menu lists the profiles of the configuration in effect.
+    fn refresh_profile_menu(&self) {
+        let (profiles, default) = profiles::profiles(&self.app.config());
+        fill_profile_menu(&self.profile_menu, &profiles, default);
     }
 
     /// ghostty's new tab, at window-new-tab-position.
@@ -1526,6 +1584,14 @@ impl Window {
             add(name, Box::new(move |win| win.command(Command::SplitWindow { horizontal, before, full: false, cwd_of_active: true })));
         }
         add("new-tab", Box::new(|win| win.new_tab()));
+        let new_tab_profile = gio::SimpleAction::new("new-tab-profile", Some(glib::VariantTy::UINT64));
+        let weak = Rc::downgrade(self);
+        new_tab_profile.connect_activate(move |_, index| {
+            if let (Some(win), Some(index)) = (weak.upgrade(), index.and_then(u64::from_variant)) {
+                win.new_pane_with(index as usize, |win| win.new_tab());
+            }
+        });
+        self.window.add_action(&new_tab_profile);
         add("new-window", Box::new(|win| {
             let parent = win.state.borrow().session.active_pane();
             win.app.new_window(Some(parent));
@@ -1840,6 +1906,12 @@ impl Window {
         let config = self.app.config();
         let mut entries = palette::commands(&config, self.app.server.prefix());
         entries.extend(self.app.focus_entries());
+        // Windows Terminal's New tab and Split pane commands for each profile.
+        let (profiles, _) = profiles::profiles(&config);
+        if profiles.len() >= 2 {
+            let commands = profiles.iter().enumerate().flat_map(|(i, p)| palette::new_pane(i, &p.name, &p.command_line()));
+            entries.extend(commands);
+        }
         let weak = Rc::downgrade(self);
         palette::present(&self.window, entries, config.keybind.clone(), move |run| {
             if let Some(win) = weak.upgrade() {
@@ -1867,6 +1939,15 @@ impl Window {
             Run::Focus(id) => self.app.present_surface(id),
             // Profiles are in the list a new pane shows, not in the palette.
             Run::Profile(_) => {}
+            Run::NewPane { profile, place } => self.new_pane_with(profile, |win| match place {
+                Place::Tab => win.new_tab(),
+                Place::Right | Place::Down => win.command(Command::SplitWindow {
+                    horizontal: place == Place::Right,
+                    before: false,
+                    full: false,
+                    cwd_of_active: true,
+                }),
+            }),
         }
     }
 
@@ -1874,7 +1955,8 @@ impl Window {
     /// the chosen one's program starts, in `dir` for a WSL profile, and
     /// closing the list without a choice closes the pane.
     fn choose_profile(self: &Rc<Self>, pane: PaneId, profiles: Vec<Profile>, default: usize, dir: Option<String>) {
-        let entries = profiles.iter().enumerate().map(|(i, p)| palette::profile(i, &p.name, &p.command_line())).collect();
+        let entries =
+            profiles.iter().enumerate().map(|(i, p)| palette::profile(i, &p.name, &p.command_line(), i == default)).collect();
         let (weak, closing) = (Rc::downgrade(self), Rc::downgrade(self));
         let chosen = move |run| {
             if let (Some(win), Run::Profile(i)) = (weak.upgrade(), run) {
@@ -2192,7 +2274,8 @@ impl Window {
                     if program.is_none() {
                         let (profiles, default) = profiles::profiles(&self.app.config());
                         let dir = if inherit_cwd { self.app.reported_dir(parent) } else { None };
-                        match profiles::start(profiles.len(), default, parent.is_none()) {
+                        let requested = self.next_profile.take().filter(|&i| i < profiles.len());
+                        match requested.map_or_else(|| profiles::start(profiles.len(), default, parent.is_none()), Start::Profile) {
                             Start::Configured => {}
                             Start::Profile(i) => program = Some(profiles[i].program_in(dir.as_deref())),
                             Start::Choice => choice = Some((profiles, default, dir)),
