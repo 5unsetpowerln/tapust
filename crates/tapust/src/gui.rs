@@ -5,7 +5,7 @@
 //! windows move their tmux windows between the sessions.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 #[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -28,11 +28,14 @@ use crate::config::{
     TabsLocation, Theme, TitlebarStyle, WindowTheme, WorkingDirectory,
 };
 use crate::font;
+use crate::control;
 use crate::input;
+use crate::layout::{Layout, Tree};
 use crate::notifications;
 use crate::palette::{self, Run};
 use crate::profiles::{self, Profile, Start};
 use crate::pty::{ChildExit, PaneIo, Program, Pty};
+use crate::stylesheet::Stylesheet;
 use crate::surface::{self, Event, Surface};
 use crate::theme;
 
@@ -97,6 +100,15 @@ pub struct App {
     windows: RefCell<Vec<Rc<Window>>>,
     /// The window showing each pane, which gets the pane's events.
     owners: RefCell<HashMap<PaneId, Weak<Window>>>,
+    /// The directories of a restored layout's panes, which they start in.
+    restored_cwds: RefCell<HashMap<PaneId, PathBuf>>,
+    /// Surface events waiting for the one being handled, or for their
+    /// window's state to be free, in the order they came (see `handle`).
+    deferred: RefCell<VecDeque<(PaneId, Event)>>,
+    /// A surface event is being handled.
+    handling: Cell<bool>,
+    /// An idle will handle the deferred events.
+    idle_scheduled: Cell<bool>,
     /// The directory tapust started in (working-directory = inherit).
     cwd: PathBuf,
     /// What the next new pane runs instead of the configured command: `-e`
@@ -106,6 +118,8 @@ pub struct App {
     /// The configuration was read for a dark style (ghostty's conditional
     /// theme state).
     theme_dark: Cell<bool>,
+    /// libadwaita's stylesheet when tapust loads it.
+    stylesheet: RefCell<Option<Rc<Stylesheet>>>,
     /// The stylesheet, whose runtime rules follow the configuration.
     css: gtk::CssProvider,
     /// The gtk-custom-css files, over the stylesheet.
@@ -430,10 +444,11 @@ fn header_buttons(overview: &adw::TabOverview, flat: bool) -> (adw::SplitButton,
     overview.bind_property("open", &overview_toggle, "active").bidirectional().sync_create().build();
     let menu = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
-        .menu_model(&main_menu())
         .tooltip_text("Main Menu")
         .can_focus(false)
         .build();
+    // The menu's popover is made as it first opens, not with the window.
+    menu.set_create_popup_func(|menu| menu.set_menu_model(Some(&main_menu())));
     if flat {
         new_tab.add_css_class("flat");
         overview_toggle.add_css_class("flat");
@@ -532,8 +547,17 @@ fn main_menu() -> gio::Menu {
     menu
 }
 
+/// The scale of the first monitor, which a new window is likely shown on.
+fn first_scale() -> f64 {
+    gdk::Display::default()
+        .and_then(|d| d.monitors().item(0))
+        .and_then(|m| m.downcast::<gdk::Monitor>().ok())
+        .map_or(1.0, |m| m.scale())
+}
+
 impl App {
-    pub fn build(application: &adw::Application, command: Option<Vec<OsString>>) -> Rc<App> {
+    /// The application with its first window, or the windows of `layout`.
+    pub fn build(application: &adw::Application, command: Option<Vec<OsString>>, layout: Option<Layout>) -> Rc<App> {
         let display = gdk::Display::default().expect("display");
         let css = gtk::CssProvider::new();
         gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -542,10 +566,15 @@ impl App {
             server: Server::new(),
             windows: RefCell::new(Vec::new()),
             owners: RefCell::new(HashMap::new()),
+            restored_cwds: RefCell::new(HashMap::new()),
+            deferred: RefCell::new(VecDeque::new()),
+            handling: Cell::new(false),
+            idle_scheduled: Cell::new(false),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
             command: RefCell::new(command),
             config: RefCell::new(Rc::new(Config::default())),
             theme_dark: Cell::new(false),
+            stylesheet: RefCell::new(None),
             css,
             custom_css: RefCell::new(Vec::new()),
             errors: RefCell::new(None),
@@ -556,9 +585,27 @@ impl App {
         let (config, mut diagnostics) = app.read_config();
         *app.config.borrow_mut() = Rc::new(config);
         diagnostics.extend(app.apply_config());
+        // The first window's pane takes these, before its window is shown.
+        let config = app.config();
+        font::Fonts::preload(config.font_family(), config.font_size, first_scale());
+        // While the stylesheet is parsed, which creates no thread: creating
+        // one waits for the drivers' dlopen to release the loader's lock.
+        crate::gl::prepare(&display);
+        // Loaded once the configuration has set the color scheme.
+        *app.stylesheet.borrow_mut() = Stylesheet::follow(&display, &app.application.style_manager());
         app.add_actions();
         app.follow_style();
-        app.new_window(None);
+        // Listening before the first pane starts, which gets the socket.
+        let weak = Rc::downgrade(&app);
+        let save = move |path: &Path| weak.upgrade().ok_or("tapust is ending")?.layout().write(path);
+        if let Err(err) = control::listen(save) {
+            eprintln!("tapust: {err}");
+        }
+        application.connect_shutdown(|_| control::remove());
+        match layout {
+            Some(layout) => app.restore(&layout),
+            None => app.new_window(None),
+        }
         // ghostty shows the errors of the configuration it starts with on
         // their own, not knowing whether a window will come.
         app.show_errors(&diagnostics);
@@ -795,6 +842,40 @@ impl App {
     /// takes the directory and font size of `parent`.
     fn new_window(self: &Rc<Self>, parent: Option<PaneId>) {
         let (session, effects) = Session::new(&self.server, parent);
+        self.show_session(session, effects);
+    }
+
+    /// A window for each of `layout`'s, with its tabs and splits, whose
+    /// panes start in their directories.
+    fn restore(self: &Rc<Self>, layout: &Layout) {
+        for tabs in &layout.windows {
+            let mut dirs = Vec::new();
+            let trees: Vec<Node> = tabs.iter().map(|tree| tree.to_node(&mut dirs)).collect();
+            let (session, effects, panes) = Session::restore(&self.server, &trees);
+            let known = panes.into_iter().zip(dirs).filter_map(|(pane, dir)| Some((pane, dir?)));
+            self.restored_cwds.borrow_mut().extend(known);
+            self.show_session(session, effects);
+        }
+    }
+
+    /// The windows, tabs and splits, with each pane's directory: its
+    /// foreground process's, which a split would start in, or the one it
+    /// starts in when its program has not started (a tab not shown yet).
+    pub fn layout(&self) -> Layout {
+        let windows = self.windows().into_iter().map(|window| {
+            let st = window.state.borrow();
+            let cwd = |pane| {
+                let p = st.panes.get(&pane)?;
+                p.io.as_ref().and_then(|io| io.cwd()).or_else(|| Some(p.cwd.clone()))
+            };
+            let tabs = st.session.windows().into_iter();
+            tabs.filter_map(|w| Some(Tree::of(st.session.tree(w.index)?.0, &cwd))).collect::<Vec<_>>()
+        });
+        Layout { windows: windows.filter(|tabs| !tabs.is_empty()).collect() }
+    }
+
+    /// A window showing `session`, whose effects start its panes.
+    fn show_session(self: &Rc<Self>, session: Session, effects: Vec<Effect>) {
         let window = self.add_window(session);
         window.apply(effects);
         window.reconcile();
@@ -874,9 +955,47 @@ impl App {
         self.owners.borrow_mut().insert(pane, Rc::downgrade(window));
     }
 
-    /// A surface's event goes to the window that shows its pane.
-    fn handle(&self, pane: PaneId, event: Event) -> bool {
-        self.owner(pane).is_some_and(|window| window.handle(event))
+    /// A surface's event goes to the window that shows its pane, one event
+    /// at a time. Handling an event can make a surface send another at once
+    /// (a resize redraws the copy mode, which reports the selection), and so
+    /// can a surface called while a window's state is borrowed: such an
+    /// event waits until the one being handled is done, or until the next
+    /// idle, so that no handler runs while the state is borrowed. Events
+    /// that come while others wait queue behind them. A deferred event
+    /// counts as handled.
+    fn handle(self: &Rc<Self>, pane: PaneId, event: Event) -> bool {
+        let Some(window) = self.owner(pane) else { return false };
+        if self.handling.get() || !self.deferred.borrow().is_empty() || window.state.try_borrow_mut().is_err() {
+            self.defer(pane, event);
+            return true;
+        }
+        self.handling.set(true);
+        let handled = window.handle(event);
+        self.handling.set(false);
+        self.handle_deferred();
+        handled
+    }
+
+    fn defer(self: &Rc<Self>, pane: PaneId, event: Event) {
+        self.deferred.borrow_mut().push_back((pane, event));
+        // The event being handled handles the deferred ones when it is done.
+        if !self.handling.get() && !self.idle_scheduled.replace(true) {
+            let weak = Rc::downgrade(self);
+            glib::idle_add_local_once(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.idle_scheduled.set(false);
+                    app.handle_deferred();
+                }
+            });
+        }
+    }
+
+    /// The deferred events in order, each with the ones it defers in turn.
+    fn handle_deferred(self: &Rc<Self>) {
+        let events = std::mem::take(&mut *self.deferred.borrow_mut());
+        for (pane, event) in events {
+            self.handle(pane, event);
+        }
     }
 
     fn wake(&self, pane: PaneId) {
@@ -1043,7 +1162,6 @@ impl Window {
             .build();
         window.set_property("handle-menubar-accel", false);
         window.add_css_class("window");
-        window.set_icon_name(Some(theme::ICON));
         // ghostty's handleActiveState: an active window needs no attention.
         let attention = app.attention.clone();
         window.connect_is_active_notify(move |w| {
@@ -1696,7 +1814,22 @@ impl Window {
             Binding::ToggleCommandPalette => self.open_palette(pane),
             Binding::OpenConfig { new_window } => self.app.open_config(new_window),
             Binding::ReloadConfig => self.app.reload_config(),
+            Binding::Tab { next } => return self.select_tab(next),
         }
+        true
+    }
+
+    /// ghostty's selectTab for previous_tab and next_tab: the tab before or
+    /// after the selected one, wrapping around; false when there is no
+    /// other tab.
+    fn select_tab(&self, next: bool) -> bool {
+        let Some(page) = self.tab_view.selected_page() else { return false };
+        let (current, total) = (self.tab_view.page_position(&page), self.tab_view.n_pages());
+        let goto = if next { (current + 1) % total } else { (current + total - 1) % total };
+        if goto == current {
+            return false;
+        }
+        self.tab_view.set_selected_page(&self.tab_view.nth_page(goto));
         true
     }
 
@@ -1893,10 +2026,7 @@ impl Window {
             }
         };
         let Some(surface) = self.state.borrow().panes.get(&pane).map(|p| p.surface.clone()) else { return };
-        let scale = gdk::Display::default()
-            .and_then(|d| d.monitors().item(0))
-            .and_then(|m| m.downcast::<gdk::Monitor>().ok())
-            .map_or(1.0, |m| m.scale());
+        let scale = first_scale();
         let config = self.app.config();
         let natural = |widget: &gtk::Widget| widget.measure(gtk::Orientation::Vertical, -1).1;
         let content = self.toolbar.content().expect("the toolbar's content");
@@ -2049,6 +2179,9 @@ impl Window {
             match effect {
                 Effect::Spawn { pane, parent, inherit_cwd } => {
                     let (points, cwd) = self.app.origin(parent, inherit_cwd);
+                    // A restored pane's directory, while it is still there.
+                    let restored = self.app.restored_cwds.borrow_mut().remove(&pane).filter(|dir| dir.is_dir());
+                    let cwd = restored.unwrap_or(cwd);
                     self.app.set_owner(pane, self);
                     let weak = Rc::downgrade(&self.app);
                     let handler: crate::surface::Handler =
@@ -3113,6 +3246,171 @@ mod tests {
     use super::{Config, Server, apply_tmux_options, encode_paste};
     use mux::CopyAction;
 
+    /// A pane stays in copy mode while zooming, unzooming and splitting
+    /// resize it. Resizing the copy mode redraws it, and the redraw's
+    /// SelectionChanged reached the window while it was resizing the pane.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+    fn a_pane_in_copy_mode_survives_resizes() {
+        crate::headless::run("gui::tests::copy_mode_resized_in_sway");
+    }
+
+    /// The application in the headless sway, with `config` as its
+    /// configuration file, and its first window.
+    #[cfg(target_os = "linux")]
+    fn app_in_sway(
+        config: &str,
+        layout: Option<crate::layout::Layout>,
+    ) -> (std::rc::Rc<super::App>, std::rc::Rc<super::Window>) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use adw::prelude::*;
+        use gtk::gio;
+
+        use super::App;
+
+        // The headless sway's child has an empty configuration directory.
+        let dir = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory"));
+        std::fs::create_dir_all(dir.join("tapust")).unwrap();
+        std::fs::write(dir.join("tapust/config"), config).unwrap();
+        crate::font::register_embedded_fonts().unwrap();
+        let application =
+            adw::Application::builder().application_id("dev.tapust.test").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        application.register(None::<&gio::Cancellable>).expect("the application registered");
+        let built: Rc<RefCell<Option<Rc<App>>>> = Rc::default();
+        let slot = built.clone();
+        application.connect_activate(move |application| *slot.borrow_mut() = Some(App::build(application, None, layout.clone())));
+        application.activate();
+        let app = built.borrow().clone().expect("the application built");
+        crate::headless::wait_until("a window", || !app.windows().is_empty());
+        let win = app.windows()[0].clone();
+        (app, win)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "run in a headless sway by a_pane_in_copy_mode_survives_resizes"]
+    fn copy_mode_resized_in_sway() {
+        use super::{Command, PaneId, Window};
+        use crate::headless::wait_until;
+
+        let (_app, win) = app_in_sway("command = exec sleep 600\n", None);
+        let active = |win: &Window| -> PaneId { win.state.borrow().session.active_pane() };
+        let cols = |win: &Window, pane: PaneId| -> Option<u16> {
+            let st = win.state.borrow();
+            st.panes.get(&pane).and_then(|p| p.io.as_ref()).map(|io| io.shared.term.lock().cols())
+        };
+        let split = || Command::SplitWindow { horizontal: true, before: false, full: false, cwd_of_active: true };
+        win.command(split());
+        let pane = active(&win);
+        wait_until("the split's program", || cols(&win, pane).is_some());
+        win.command(Command::CopyMode { page_up: false });
+        let surface = win.state.borrow().panes[&pane].surface.clone();
+        assert!(surface.in_copy_mode());
+
+        let mut width = cols(&win, pane);
+        for (what, command) in [("zoomed", Command::ZoomPane), ("unzoomed", Command::ZoomPane), ("split", split())] {
+            win.command(command);
+            wait_until(what, || cols(&win, pane) != width);
+            width = cols(&win, pane);
+            assert!(surface.in_copy_mode(), "{what}: the pane left copy mode");
+        }
+    }
+
+    /// A layout's windows, tabs, splits and directories are restored: the
+    /// application reports the layout it was given, first from the
+    /// directories the panes start in and, once every tab was shown, from
+    /// where their programs run.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+    fn a_layout_is_restored() {
+        crate::headless::run("gui::tests::layout_restored_in_sway");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "run in a headless sway by a_layout_is_restored"]
+    fn layout_restored_in_sway() {
+        use crate::headless::wait_until;
+        use crate::layout::{Layout, Tree};
+
+        let config_home = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory"));
+        let dirs = config_home.parent().expect("the test's directory").join("dirs");
+        let dir = |name: &str| {
+            let dir = dirs.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            Tree::Pane(Some(dir))
+        };
+        let split = |horizontal, ratio, first, second| Tree::Split {
+            horizontal,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        let layout = Layout {
+            windows: vec![
+                vec![split(true, 0.25, dir("a"), split(false, 0.75, dir("b"), dir("c d"))), dir("e")],
+                vec![dir("f")],
+            ],
+        };
+        let (app, _) = app_in_sway("command = exec sleep 600\n", Some(layout.clone()));
+        assert_eq!(app.layout(), layout);
+
+        let windows = app.windows();
+        assert_eq!(windows.len(), 2);
+        for win in &windows {
+            for i in 0..win.tab_view.n_pages() {
+                win.tab_view.set_selected_page(&win.tab_view.nth_page(i));
+                let started = || win.state.borrow().session.windows()[i as usize].panes.iter().all(|p| {
+                    win.state.borrow().panes.get(&p.pane).is_some_and(|pane| pane.io.is_some())
+                });
+                wait_until("the tab's programs", started);
+            }
+        }
+        wait_until("the programs in their directories", || app.layout() == layout);
+    }
+
+    /// previous_tab and next_tab select the tab before and after, wrapping
+    /// around as ghostty's do, and the window's session follows; with one
+    /// tab they do nothing, so that a performable binding's key goes on.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+    fn previous_and_next_tab_wrap_around() {
+        crate::headless::run("gui::tests::tabs_switched_in_sway");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "run in a headless sway by previous_and_next_tab_wrap_around"]
+    fn tabs_switched_in_sway() {
+        use super::{Binding, Command, NewAt};
+        use crate::headless::wait_until;
+
+        let (_app, win) = app_in_sway("command = exec sleep 600\n", None);
+        let active = || win.state.borrow().session.active_pane();
+        let tab = || win.tab_view.selected_page().map(|page| win.tab_view.page_position(&page));
+        let first = active();
+        assert!(!win.perform(first, Binding::Tab { next: true }));
+        assert!(!win.perform(first, Binding::Tab { next: false }));
+
+        let mut panes = vec![first];
+        for n in 2..=3 {
+            win.command(Command::NewWindow { cwd_of_active: false, at: NewAt::AfterLast });
+            wait_until("the new tab", || win.tab_view.n_pages() == n);
+            panes.push(active());
+        }
+        assert_eq!(tab(), Some(2));
+        for (next, position) in [(true, 0), (true, 1), (false, 0), (false, 2), (false, 1)] {
+            assert!(win.perform(active(), Binding::Tab { next }));
+            assert_eq!(tab(), Some(position), "next: {next}");
+            assert_eq!(active(), panes[position as usize], "the session's window, next: {next}");
+        }
+    }
+
     /// With two profiles the first pane starts the default, and a split asks
     /// which one to start: the chosen profile's program runs in the new
     /// pane, and closing the list without a choice closes the pane.
@@ -3127,32 +3425,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[ignore = "run in a headless sway by a_split_starts_the_chosen_profile"]
     fn profiles_in_sway() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
         use adw::prelude::*;
-        use gtk::gio;
 
-        use super::{App, Command, PaneId, Window};
+        use super::{Command, PaneId, Window};
         use crate::headless::wait_until;
 
-        // The headless sway's child has an empty configuration directory.
-        let dir = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory"));
-        std::fs::create_dir_all(dir.join("tapust")).unwrap();
         let config = "profile = alpha = echo ALPHA-PROFILE; exec sleep 600\n\
                       profile = beta = echo BETA-PROFILE; exec sleep 600\n";
-        std::fs::write(dir.join("tapust/config"), config).unwrap();
-        crate::font::register_embedded_fonts().unwrap();
-        let application =
-            adw::Application::builder().application_id("dev.tapust.test").flags(gio::ApplicationFlags::NON_UNIQUE).build();
-        application.register(None::<&gio::Cancellable>).expect("the application registered");
-        let built: Rc<RefCell<Option<Rc<App>>>> = Rc::default();
-        let slot = built.clone();
-        application.connect_activate(move |application| *slot.borrow_mut() = Some(App::build(application, None)));
-        application.activate();
-        let app = built.borrow().clone().expect("the application built");
-        wait_until("a window", || !app.windows().is_empty());
-        let win: Rc<Window> = app.windows()[0].clone();
+        let (_app, win) = app_in_sway(config, None);
 
         let panes = |win: &Window| -> Vec<PaneId> { win.state.borrow().panes.keys().copied().collect() };
         let text = |win: &Window, pane: PaneId| -> String {

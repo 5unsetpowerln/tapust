@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 
-use super::{ChildExit, Feed, GDK_DISABLE, OTHER_TERMINALS, PaneIo, Program, READ_BUFFER, Shared, parse_window_name};
+use super::{ChildExit, Feed, OTHER_TERMINALS, PaneIo, Program, READ_BUFFER, Shared, found_for_gtk, parse_window_name};
 use crate::shell;
 
 fn cvt(ret: libc::c_int) -> io::Result<libc::c_int> {
@@ -107,12 +107,19 @@ impl Pty {
         for var in OTHER_TERMINALS {
             command.env_remove(var);
         }
-        // GTK programs started in the pane get the GDK_DISABLE tapust found.
-        match GDK_DISABLE.get() {
-            Some(Some(value)) => command.env("GDK_DISABLE", value),
-            Some(None) => command.env_remove("GDK_DISABLE"),
-            None => &mut command,
+        // `tapust --save-layout` in the pane asks this tapust, not the one
+        // tapust may have been started from.
+        match crate::control::path() {
+            Some(socket) => command.env(crate::control::ENV, socket),
+            None => command.env_remove(crate::control::ENV),
         };
+        // GTK programs started in the pane get the variables tapust found.
+        for (name, found) in found_for_gtk() {
+            match found {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
         unsafe {
             command.pre_exec(|| {
                 // A new session with the PTY as its controlling terminal.

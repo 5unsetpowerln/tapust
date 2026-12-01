@@ -59,23 +59,36 @@ impl Feed for term::Terminal {
     }
 }
 
-/// GDK_DISABLE as tapust found it, before `disable_vulkan`.
-static GDK_DISABLE: OnceLock<Option<OsString>> = OnceLock::new();
+/// The variables tapust set for GTK, with the values it found, which
+/// programs started in the panes get back.
+static FOUND: Mutex<Vec<(&'static str, Option<OsString>)>> = Mutex::new(Vec::new());
+
+/// Sets a variable GTK reads as it starts. Must run before GTK starts and
+/// before any thread does.
+pub fn set_for_gtk(name: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+    let found = std::env::var_os(name);
+    // SAFETY: no other thread runs yet, so none reads the environment.
+    unsafe { std::env::set_var(name, value) };
+    FOUND.lock().push((name, found));
+}
+
+/// The variables tapust set for GTK, each with the value a program started
+/// in a pane gets: the one tapust found, or none.
+fn found_for_gtk() -> Vec<(&'static str, Option<OsString>)> {
+    FOUND.lock().clone()
+}
 
 /// Keeps GTK from setting up Vulkan, as ghostty does: the window is then
 /// drawn with GL like the panes, without Vulkan's start-up time or a copy
 /// of each pane's GL texture into Vulkan. Must run before GTK starts and
 /// before any thread does.
 pub fn disable_vulkan() {
-    let found = std::env::var_os("GDK_DISABLE");
-    let mut value = found.clone().filter(|v| !v.is_empty()).unwrap_or_default();
+    let mut value = std::env::var_os("GDK_DISABLE").filter(|v| !v.is_empty()).unwrap_or_default();
     if !value.is_empty() {
         value.push(",");
     }
     value.push("vulkan");
-    // SAFETY: no other thread runs yet, so none reads the environment.
-    unsafe { std::env::set_var("GDK_DISABLE", value) };
-    let _ = GDK_DISABLE.set(found);
+    set_for_gtk("GDK_DISABLE", value);
 }
 
 /// Variables that identify another terminal or multiplexer to its programs.

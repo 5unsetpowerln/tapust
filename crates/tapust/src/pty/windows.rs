@@ -27,7 +27,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::winargs;
-use super::{ChildExit, Feed, GDK_DISABLE, OTHER_TERMINALS, PaneIo, Program, READ_BUFFER, Shared};
+use super::{ChildExit, Feed, OTHER_TERMINALS, PaneIo, Program, READ_BUFFER, Shared, found_for_gtk};
 
 /// The variables a terminal sets for its programs, which WSL also passes in.
 const TERMINAL_VARS: [&str; 4] = ["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"];
@@ -107,10 +107,17 @@ fn environment() -> Vec<u16> {
     for var in OTHER_TERMINALS {
         winargs::remove_var(&mut vars, var);
     }
-    match GDK_DISABLE.get() {
-        Some(Some(value)) => winargs::set_var(&mut vars, "GDK_DISABLE", value.clone()),
-        Some(None) => winargs::remove_var(&mut vars, "GDK_DISABLE"),
-        None => {}
+    // GTK programs started in the pane get the variables tapust found.
+    for (name, found) in found_for_gtk() {
+        match found {
+            Some(value) => winargs::set_var(&mut vars, name, value),
+            None => winargs::remove_var(&mut vars, name),
+        }
+    }
+    // `tapust --save-layout` in the pane asks this tapust.
+    match crate::control::path() {
+        Some(pipe) => winargs::set_var(&mut vars, crate::control::ENV, pipe),
+        None => winargs::remove_var(&mut vars, crate::control::ENV),
     }
     winargs::sort(&mut vars);
     let mut block = Vec::new();
