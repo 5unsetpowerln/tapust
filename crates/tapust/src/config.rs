@@ -285,7 +285,10 @@ impl Default for Config {
             command: None,
             profiles: Vec::new(),
             default_profile: None,
-            working_directory: WorkingDirectory::Inherit,
+            // Windows Terminal starts its profiles in %USERPROFILE%; a
+            // program started from the Start menu has no directory of the
+            // user's to inherit.
+            working_directory: if cfg!(windows) { WorkingDirectory::Home } else { WorkingDirectory::Inherit },
             copy_on_select: CopyOnSelect::Primary,
             confirm_close_surface: ConfirmClose::True,
             keybind: Keybinds::default(),
