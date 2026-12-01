@@ -20,9 +20,7 @@
 //! directory is a pane whose directory was not known. A directory's `%` and
 //! newline bytes are written as `%25` and `%0A`, as in OSC 7's URLs.
 
-use std::ffi::OsString;
 use std::io::Write;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use mux::{Node, PaneId, Split};
@@ -79,9 +77,9 @@ impl Tree {
         match self {
             Tree::Pane(dir) => {
                 out.extend_from_slice(b"pane");
-                if let Some(dir) = dir {
+                if let Some(bytes) = dir.as_deref().and_then(path_bytes) {
                     out.push(b' ');
-                    encode(dir.as_os_str().as_bytes(), out);
+                    encode(bytes, out);
                 }
                 out.push(b'\n');
             }
@@ -185,7 +183,7 @@ fn parse_tree(lines: &mut Lines) -> Result<Tree, String> {
     }
     if let Some(dir) = line.strip_prefix(b"pane ") {
         let dir = decode(dir).ok_or_else(|| at(n, "a bad % escape in the directory"))?;
-        return Ok(Tree::Pane(Some(PathBuf::from(OsString::from_vec(dir)))));
+        return Ok(Tree::Pane(Some(path_from_bytes(dir).ok_or_else(|| at(n, "the directory is not UTF-8"))?)));
     }
     let Some(split) = line.strip_prefix(b"split ") else { return Err(at(n, "a pane or split was expected")) };
     let split = std::str::from_utf8(split).map_err(|_| at(n, "a bad split"))?;
@@ -199,6 +197,30 @@ fn parse_tree(lines: &mut Lines) -> Result<Tree, String> {
     let first = Box::new(parse_tree(lines)?);
     let second = Box::new(parse_tree(lines)?);
     Ok(Tree::Split { horizontal, ratio, first, second })
+}
+
+/// A path as the file keeps it: its bytes on Unix, and UTF-8 on Windows,
+/// whose paths are UTF-16; none for a Windows path that is not Unicode.
+#[cfg(unix)]
+pub(crate) fn path_bytes(path: &Path) -> Option<&[u8]> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(path.as_os_str().as_bytes())
+}
+
+#[cfg(windows)]
+pub(crate) fn path_bytes(path: &Path) -> Option<&[u8]> {
+    path.to_str().map(str::as_bytes)
+}
+
+#[cfg(unix)]
+pub(crate) fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    Some(std::ffi::OsString::from_vec(bytes).into())
+}
+
+#[cfg(windows)]
+pub(crate) fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    String::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
 pub(crate) fn encode(bytes: &[u8], out: &mut Vec<u8>) {
