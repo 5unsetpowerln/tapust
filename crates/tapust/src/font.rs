@@ -488,8 +488,26 @@ mod tests {
             let drawn = fonts.rasterize(ch, face_for(false, false)).unwrap();
             let key = GlyphKey { font_key: symbols, character: ch, size: fonts.size };
             let bundled = to_bitmap(fonts.rasterizer.borrow_mut().get_glyph(key).unwrap());
-            let same = (drawn.width, drawn.height, &drawn.rgba) == (bundled.width, bundled.height, &bundled.rgba);
-            assert!(same, "{ch:?}: {}x{} drawn, {}x{} bundled", drawn.width, drawn.height, bundled.width, bundled.height);
+            assert!(same(&drawn, &bundled), "{ch:?}: {}x{} drawn, {}x{} bundled", drawn.width, drawn.height, bundled.width, bundled.height);
         }
+    }
+
+    /// A character the terminal font lacks comes from the first further
+    /// family that has it, before the system's fallback, which takes Noto
+    /// Sans Mono CJK JP for a kanji here.
+    #[test]
+    fn what_the_terminal_font_lacks_comes_from_the_next_family() {
+        register_embedded_fonts().unwrap();
+        let family = "Noto Serif CJK JP";
+        assert!(family_exists(family), "the test draws with {family}");
+        let points = crate::theme::FONT_POINTS;
+        let draw = |families: &[&str]| Fonts::new(families, points, 1.0).unwrap().rasterize('\u{65E5}', face_for(false, false)).unwrap();
+        let drawn = draw(&[default_family(), family]);
+        assert!(same(&drawn, &draw(&[family])));
+        assert!(!same(&drawn, &draw(&[default_family()])));
+    }
+
+    fn same(a: &Bitmap, b: &Bitmap) -> bool {
+        (a.width, a.height, a.left, a.top, &a.rgba) == (b.width, b.height, b.left, b.top, &b.rgba)
     }
 }
