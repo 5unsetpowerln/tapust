@@ -1,0 +1,19 @@
+[package]
+name = "tapust-render"
+description = "Draws tapust's cell grids and its own UI with wgpu"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "render"
+
+[dependencies]
+term = { package = "tapust-term", path = "../term" }
+font = { package = "tapust-font", path = "../font" }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+
+[dev-dependencies]
+# Only for the test that opens a real window.
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen"] }
