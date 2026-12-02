@@ -200,8 +200,17 @@ struct Tracked<'a> {
 /// ghostty's Screen.resize. The cursor, the saved cursor, the selection's
 /// ends and the top row of a view scrolled into the history are pins. The
 /// cursor's row stays on the screen, and a saved cursor whose row left it
-/// is clamped to it.
-fn resize_screen(grid: &Grid, cols: usize, rows: usize, reflow: bool, redraw: Redraw, t: Tracked) -> Grid {
+/// is clamped to it. The prompt the shell redraws is cleared, or with
+/// `defer`, returned to clear (all of it or not) when the shell redraws.
+fn resize_screen(
+    grid: &Grid,
+    cols: usize,
+    rows: usize,
+    reflow: bool,
+    redraw: Redraw,
+    defer: bool,
+    t: Tracked,
+) -> (Grid, Option<bool>) {
     let (first, hist) = (grid.first_line(), grid.hist_len());
     let cursor = t.cursor;
     // The order of ghostty's tracked pins after the cursor's.
@@ -229,8 +238,13 @@ fn resize_screen(grid: &Grid, cols: usize, rows: usize, reflow: bool, redraw: Re
         cursor.pending_wrap = false;
         cursor.x += 1;
     }
+    let mut clear = None;
     if cursor.semantic != Semantic::Output && redraw != Redraw::None {
-        grid.clear_prompt(hist + cursor.y, redraw == Redraw::All);
+        if defer {
+            clear = Some(redraw == Redraw::All);
+        } else {
+            grid.clear_prompt(hist + cursor.y, redraw == Redraw::All);
+        }
     }
     if let (Some(s), Some(i)) = (t.saved.as_mut(), saved) {
         let (line, x) = pins[i];
@@ -257,7 +271,7 @@ fn resize_screen(grid: &Grid, cols: usize, rows: usize, reflow: bool, redraw: Re
     if let Some(i) = view {
         *t.view_offset = hist.saturating_sub(pins[i].0);
     }
-    grid
+    (grid, clear)
 }
 
 fn default_tabs(cols: usize) -> Vec<bool> {
@@ -321,6 +335,9 @@ pub(crate) struct Term {
     pub focused: bool,
     /// When a synchronized update (DECSET 2026) was last begun.
     pub sync_begun: Option<std::time::Instant>,
+    /// The prompt a resize left for the shell to redraw, cleared (all of it,
+    /// or its last row) when the shell prints next.
+    prompt_clear: Option<bool>,
     /// The pointer's CSS cursor name (OSC 22, mouse reporting).
     pub mouse_shape: &'static str,
     /// ghostty's cursor semantic_content: what the shell is printing now
@@ -391,6 +408,7 @@ impl Term {
             cursor_is_default: true,
             focused: true,
             sync_begun: None,
+            prompt_clear: None,
             mouse_shape: "text",
             semantic: Semantic::Output,
             semantic_clear_eol: false,
@@ -605,9 +623,23 @@ impl Term {
 
     // ---- Printing ------------------------------------------------------
 
+    /// The shell prints its prompt again after a resize: what was left of
+    /// the prompt goes first.
+    fn clear_redrawn_prompt(&mut self) {
+        if let Some(all) = self.prompt_clear.take()
+            && !self.alt_active
+        {
+            let line = self.grid.hist_len() + self.y;
+            self.grid.clear_prompt(line, all);
+        }
+    }
+
     /// Prints a run of printable ASCII.
     #[inline(always)]
     pub fn print_ascii(&mut self, mut s: &[u8]) {
+        if self.prompt_clear.is_some() {
+            self.clear_redrawn_prompt();
+        }
         if self.slow {
             return self.print_slow(s);
         }
@@ -658,6 +690,9 @@ impl Term {
 
     /// Prints decoded codepoints.
     pub fn print_run(&mut self, cps: &[u32]) {
+        if self.prompt_clear.is_some() {
+            self.clear_redrawn_prompt();
+        }
         self.resolve_pen();
         if self.slow {
             for &cp in cps {
@@ -1029,6 +1064,9 @@ impl Term {
         };
         match action {
             b'A' | b'N' => {
+                // A shell redrawing its prompt after a resize marks it before
+                // printing it: what was left of the old one goes first.
+                self.clear_redrawn_prompt();
                 self.fresh_line();
                 prompt(self);
                 // ghostty reads click_events first (1 absolute, 2 relative),
@@ -2005,8 +2043,12 @@ impl Term {
         let alt_tracked =
             Tracked { cursor: alt_cursor, saved: alt_saved, selection: alt_selection, view_offset: alt_view_offset };
         let (grid, alt_grid) = if alt { (&self.other, &self.grid) } else { (&self.grid, &self.other) };
-        let primary = resize_screen(grid, cols, rows, self.autowrap, self.redraw, tracked);
-        let alternate = resize_screen(alt_grid, cols, rows, false, Redraw::None, alt_tracked);
+        // Unlike ghostty, the shown prompt is cleared once the shell redraws
+        // it, not at the resize: a frame drawn between would show it gone,
+        // and resizing a pane by a key held down would make it flicker.
+        let (primary, clear) = resize_screen(grid, cols, rows, self.autowrap, self.redraw, !alt, tracked);
+        let (alternate, _) = resize_screen(alt_grid, cols, rows, false, Redraw::None, false, alt_tracked);
+        self.prompt_clear = clear;
         (self.grid, self.other) = if alt { (alternate, primary) } else { (primary, alternate) };
         (self.x, self.y, self.pending_wrap) = (active.x, active.y, active.pending_wrap);
         self.other_cursor = inactive;
