@@ -7,6 +7,8 @@ mod config;
 mod control;
 mod copy;
 mod edit;
+#[cfg(test)]
+mod headless;
 mod input;
 mod layout;
 mod links;

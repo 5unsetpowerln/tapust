@@ -587,6 +587,12 @@ impl Driver {
     fn window(&self, id: WindowId) -> Option<Rc<Window>> {
         self.app.as_ref()?.windows().into_iter().find(|w| w.id() == Some(id))
     }
+
+    /// tapust, once the loop has built it.
+    #[cfg(test)]
+    pub fn app(&self) -> Option<Rc<App>> {
+        self.app.clone()
+    }
 }
 
 impl ApplicationHandler<Call> for Driver {
