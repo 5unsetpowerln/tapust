@@ -13,13 +13,16 @@ On Linux:
 - fontconfig
 - FreeType
 
-On Windows (10 1809 or later, for ConPTY), from MSYS2's UCRT64 environment:
+For Windows (10 1809 or later, for ConPTY), built on Linux with
+`scripts/build-windows.sh`:
 
-- `mingw-w64-ucrt-x86_64-gtk4`
-- `mingw-w64-ucrt-x86_64-libadwaita`
-- `mingw-w64-ucrt-x86_64-pkgconf`
-- `mingw-w64-ucrt-x86_64-gcc`, which links and builds Oniguruma
 - Rust's `x86_64-pc-windows-gnu` target
+- mingw-w64 (`x86_64-w64-mingw32-gcc`, which links and builds Oniguruma,
+  and `x86_64-w64-mingw32-objdump`)
+- pkg-config
+- `glib-compile-schemas`
+- Python 3.14
+- MSYS2's UCRT64 GTK 4 and libadwaita packages, which the script downloads
 
 The tests also run `/bin/sh`, `bash`, `fish`, `tmux` (3.6), `timeout`,
 `pkill` and `sway` (`TAPUST_TEST_SWAY` names another); on Windows,
