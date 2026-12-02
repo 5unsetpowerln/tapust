@@ -133,7 +133,10 @@ fn serve(connection: Connection, requests: Channel<Request>, reply: Sender<Optio
     let data_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
     let primary_manager = PrimarySelectionManagerState::bind(&globals, &qh).ok();
     let seat_state = SeatState::new(&globals, &qh);
-    let seats = seat_state.seats().map(|seat| (seat.id(), SeatInput::default())).collect();
+    let seats = seat_state
+        .seats()
+        .map(|seat| (seat.id(), SeatInput::new(&seat, data_manager.as_ref(), primary_manager.as_ref(), &qh)))
+        .collect();
     let mut state = State {
         registry: RegistryState::new(&globals),
         seat_state,
@@ -178,6 +181,23 @@ struct SeatInput {
     primary_device: Option<PrimarySelectionDevice>,
     focused: bool,
     serial: u32,
+}
+
+impl SeatInput {
+    /// As GTK, a seat's selection devices come with the seat, also when it
+    /// has no keyboard yet: a compositor (mutter) may not tell a device made
+    /// after the keyboard's focus about the selection.
+    fn new(
+        seat: &WlSeat,
+        data: Option<&DataDeviceManagerState>,
+        primary: Option<&PrimarySelectionManagerState>,
+        qh: &QueueHandle<State>,
+    ) -> SeatInput {
+        let mut input = SeatInput::default();
+        input.data_device = data.map(|m| m.get_data_device(qh, seat));
+        input.primary_device = primary.map(|m| m.get_selection_device(qh, seat));
+        input
+    }
 }
 
 impl Drop for SeatInput {
@@ -342,23 +362,16 @@ impl SeatHandler for State {
         &mut self.seat_state
     }
 
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
-        self.seats.insert(seat.id(), SeatInput::default());
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat) {
+        let input = SeatInput::new(&seat, self.data_manager.as_ref(), self.primary_manager.as_ref(), qh);
+        self.seats.insert(seat.id(), input);
     }
 
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
         let Some(input) = self.seats.get_mut(&seat.id()) else { return };
         match capability {
-            // The selections go with the keyboard.
-            Capability::Keyboard => {
-                input.keyboard = Some(seat.get_keyboard(qh, seat.id()));
-                if input.data_device.is_none() {
-                    input.data_device = self.data_manager.as_ref().map(|m| m.get_data_device(qh, &seat));
-                }
-                if input.primary_device.is_none() {
-                    input.primary_device = self.primary_manager.as_ref().map(|m| m.get_selection_device(qh, &seat));
-                }
-            }
+            // The keyboard's focus and serials set the selections.
+            Capability::Keyboard => input.keyboard = Some(seat.get_keyboard(qh, seat.id())),
             Capability::Pointer => input.pointer = self.seat_state.get_pointer(qh, &seat).ok(),
             _ => {}
         }
@@ -368,8 +381,7 @@ impl SeatHandler for State {
         let Some(input) = self.seats.get_mut(&seat.id()) else { return };
         match capability {
             Capability::Keyboard => {
-                input.data_device = None;
-                input.primary_device = None;
+                input.focused = false;
                 if let Some(keyboard) = input.keyboard.take().filter(|k| k.version() >= 3) {
                     keyboard.release();
                 }
