@@ -956,6 +956,7 @@ fn screen_resize_more_cols_requiring_a_wide_spacer_head() {
 }
 
 // ghostty: "Screen: resize more cols with cursor at prompt"
+// tapust differs from ghostty: the prompt is cleared when the shell redraws it.
 #[test]
 fn screen_resize_more_cols_with_cursor_at_prompt() {
     let mut t = with_history(10, 3);
@@ -963,7 +964,9 @@ fn screen_resize_more_cols_with_cursor_at_prompt() {
     assert_eq!(viewport(&t), "ABCDE\n> echo");
     t.resize(20, 3);
     assert_eq!(cursor(&t), (6, 1));
-    assert_eq!(viewport(&t), "ABCDE");
+    assert_eq!(viewport(&t), "ABCDE\n> echo");
+    write(&mut t, "\r$");
+    assert_eq!(viewport(&t), "ABCDE\n$");
 }
 
 // ghostty: "Screen: resize more cols with cursor not at prompt"
@@ -984,7 +987,9 @@ fn screen_resize_with_prompt_redraw_last_clears_only_one_line() {
     write(&mut t, "ABCDE\n\x1b]133;A;redraw=last\x07> \x1b]133;B\x07hello\nworld");
     assert_eq!(viewport(&t), "ABCDE\n> hello\nworld");
     t.resize(20, 4);
-    assert_eq!(viewport(&t), "ABCDE\n> hello");
+    assert_eq!(viewport(&t), "ABCDE\n> hello\nworld");
+    write(&mut t, "\rW");
+    assert_eq!(viewport(&t), "ABCDE\n> hello\nW");
 }
 
 // ghostty: "Screen: resize with prompt_redraw last multiline prompt clears only last line"
@@ -994,7 +999,9 @@ fn screen_resize_with_prompt_redraw_last_multiline_prompt_clears_only_last_line(
     write(&mut t, "\x1b]133;A;redraw=last\x07line1\n\x1b]133;P;k=c\x07line2\n\x1b]133;P;k=c\x07line3");
     assert_eq!(viewport(&t), "line1\nline2\nline3");
     t.resize(30, 5);
-    assert_eq!(viewport(&t), "line1\nline2");
+    assert_eq!(viewport(&t), "line1\nline2\nline3");
+    write(&mut t, "\rL");
+    assert_eq!(viewport(&t), "line1\nline2\nL");
 }
 
 // ---- PageList.zig ---------------------------------------------------------
@@ -1917,7 +1924,23 @@ fn a_prompt_split_by_a_reflow_is_cleared_whole() {
     let mut t = with_history(20, 3);
     write(&mut t, "out\n\x1b]133;A\x07$ \x1b]133;B\x07echo abcdefghij");
     t.resize(10, 3);
-    assert_eq!(viewport(&t), "out");
+    assert_eq!(viewport(&t), "out\n$ echo abc\ndefghij");
     assert_eq!(t.line_prompt(active_top(&t) + 1), PromptMark::Prompt);
     assert_eq!(t.line_prompt(active_top(&t) + 2), PromptMark::Continuation);
+    // The shell's redraw clears both rows of the prompt.
+    write(&mut t, "\r$");
+    assert_eq!(viewport(&t), "out\n\n$");
+}
+
+// A shell that marks its redrawn prompt before printing it (fish: OSC 133;A
+// at the cursor's row) has the whole old prompt cleared first, also the rows
+// above the cursor that a reflow split it into.
+#[test]
+fn a_prompt_redrawn_with_its_mark_is_cleared_whole() {
+    let mut t = with_history(20, 3);
+    write(&mut t, "out\n\x1b]133;A\x07$ \x1b]133;B\x07echo abcdefghij");
+    t.resize(10, 3);
+    assert_eq!(viewport(&t), "out\n$ echo abc\ndefghij");
+    write(&mut t, "\r\x1b]133;A\x07$ ");
+    assert_eq!(viewport(&t), "out\n\n$ ");
 }
