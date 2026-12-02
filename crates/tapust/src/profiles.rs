@@ -17,11 +17,14 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The program as the profile list shows it.
+    /// The program as the profile list shows it, without the encoded script
+    /// a found PowerShell runs, which says nothing to a reader.
     pub fn command_line(&self) -> String {
         match &self.program {
             Program::LoginShell => "login shell".to_owned(),
-            Program::Argv(argv) => argv.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+            Program::Argv(argv) => {
+                argv.iter().take_while(|a| *a != "-EncodedCommand").map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ")
+            }
             Program::ShellCommand(line) => line.clone(),
         }
     }
@@ -199,10 +202,24 @@ pub fn wsl_distributions<'a>(keys: impl IntoIterator<Item = (&'a str, Option<u32
         .collect()
 }
 
+/// Standard base64, with padding, as PowerShell's -EncodedCommand reads it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &byte)| n | u32::from(byte) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { char::from(DIGITS[(n >> (18 - 6 * i) & 63) as usize]) } else { '=' });
+        }
+    }
+    out
+}
+
 /// tapust's PowerShell integration: the prompt reports the directory
 /// (OSC 7, so that a split starts there) and marks itself (OSC 133).
 #[cfg(windows)]
-pub const POWERSHELL_INTEGRATION: &str = r#"# tapust's PowerShell integration, loaded by the profiles tapust finds.
+pub const POWERSHELL_INTEGRATION: &str = r#"# tapust's PowerShell integration, run by the profiles tapust finds.
 $global:__tapust_prompt = $function:prompt
 function global:prompt {
     $esc = [char]27
@@ -237,12 +254,7 @@ mod windows {
     /// distributions. The default is the best PowerShell 7, else Windows
     /// PowerShell.
     pub(super) fn find() -> (Vec<Profile>, usize) {
-        let integration = powershell_integration();
-        let powershell = |name: String, exe: &Path| Profile {
-            name,
-            program: Program::Argv(powershell_argv(exe, integration.as_deref())),
-            wsl: None,
-        };
+        let powershell = |name: String, exe: &Path| Profile { name, program: Program::Argv(powershell_argv(exe)), wsl: None };
         let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
         let mut profiles = vec![
             powershell("Windows PowerShell".to_owned(), &root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")),
@@ -321,28 +333,13 @@ mod windows {
         found
     }
 
-    /// PowerShell with the integration script dot-sourced, staying open.
-    fn powershell_argv(exe: &Path, integration: Option<&Path>) -> Vec<std::ffi::OsString> {
-        let mut argv = vec![exe.as_os_str().to_owned(), "-NoLogo".into()];
-        if let Some(script) = integration {
-            let quoted = script.to_string_lossy().replace('\'', "''");
-            argv.extend(["-NoExit".into(), "-Command".into(), format!(". '{quoted}'").into()]);
-        }
-        argv
-    }
-
-    /// The integration script under %LOCALAPPDATA%, written when it differs.
-    fn powershell_integration() -> Option<PathBuf> {
-        let dir = env_dir("LOCALAPPDATA")?.join(r"tapust\shell-integration");
-        let path = dir.join("tapust.ps1");
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(POWERSHELL_INTEGRATION) {
-            let written = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, POWERSHELL_INTEGRATION));
-            if let Err(err) = written {
-                eprintln!("tapust: cannot write {}: {err}", path.display());
-                return None;
-            }
-        }
-        Some(path)
+    /// PowerShell running tapust's integration, staying open. The script
+    /// goes as a command, base64 of its UTF-16 (-EncodedCommand), not as a
+    /// file to dot-source: Windows' default execution policy (Restricted)
+    /// runs commands but no script files.
+    fn powershell_argv(exe: &Path) -> Vec<std::ffi::OsString> {
+        let encoded = super::base64(&POWERSHELL_INTEGRATION.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        vec![exe.into(), "-NoLogo".into(), "-NoExit".into(), "-EncodedCommand".into(), encoded.into()]
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -472,6 +469,14 @@ mod windows {
 mod tests {
     use super::*;
 
+    /// PowerShell's -EncodedCommand takes standard base64 of UTF-16LE, as
+    /// in its help: "dir" is ZABpAHIA.
+    #[test]
+    fn base64_as_encoded_commands_take_it() {
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        assert_eq!(base64(&utf16("dir")), "ZABpAHIA");
+        assert_eq!([base64(b"M"), base64(b"Ma"), base64(b"Man"), base64(b"")], ["TQ==", "TWE=", "TWFu", ""]);
+    }
     #[test]
     fn panes_made_later_choose_among_two_profiles_or_more() {
         assert_eq!(start(0, 0, false), Start::Configured);
