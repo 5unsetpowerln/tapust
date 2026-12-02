@@ -1,5 +1,7 @@
 [workspace]
-members = ["crates/term", "crates/mux", "crates/tapust"]
+members = ["crates/term", "crates/mux", "crates/tapust", "crates/tapust-gui"]
+# Windows only: tapust-gui is tapust as the DLL its Windows launcher loads.
+default-members = ["crates/term", "crates/mux", "crates/tapust"]
 resolver = "3"
 
 [workspace.package]

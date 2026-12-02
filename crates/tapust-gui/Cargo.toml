@@ -1,0 +1,12 @@
+[package]
+name = "tapust-gui"
+description = "tapust for Windows as the DLL that its launcher loads once it has found GTK"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "tapust_gui"
+crate-type = ["cdylib"]
+
+[dependencies]
+tapust = { path = "../tapust", default-features = false }

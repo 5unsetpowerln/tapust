@@ -1495,6 +1495,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tapust-gui"
+version = "0.1.0"
+dependencies = [
+ "tapust",
+]
+
+[[package]]
 name = "tapust-mux"
 version = "0.1.0"
 
