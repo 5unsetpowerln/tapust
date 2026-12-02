@@ -3293,6 +3293,8 @@ mod tests {
         };
         press("b", KeyCode::KeyB, ModifiersState::CONTROL);
         win.held_key.released(PhysicalKey::Code(KeyCode::KeyB));
+        // After the prefix keys are commands, which no input method takes.
+        assert!(!win.ime_on.get(), "the input method is off after the prefix");
         let start = divider();
         press("L", KeyCode::KeyL, ModifiersState::SHIFT);
         tapust.wait_until("the first resize", || divider() != start);
@@ -3307,6 +3309,8 @@ mod tests {
         // Each resize moves the divider by the same cells, give or take a
         // pixel of rounding.
         tapust.wait_until("three more resizes", || (divider() - start - 4 * step).abs() <= 3);
+        // The repeat time over, keys are text again.
+        tapust.wait_until("the input method back on", || win.ime_on.get());
     }
 
     /// What every pane runs in the headless sway: 30 lines of text, then

@@ -482,6 +482,25 @@ fn held_key_repeats_its_binding_while_held() {
 }
 
 #[test]
+fn a_binding_is_awaited_after_the_prefix_until_the_root_table() {
+    let t = Instant::now();
+    let mut s = new_session();
+    ok(&mut s, split(true));
+    assert!(!s.awaits_binding());
+    s.key(ctrl('b'), t);
+    assert!(s.awaits_binding());
+    // A binding that does not repeat goes back to the root table.
+    s.key(ch('z'), t);
+    assert!(!s.awaits_binding());
+    // A -r binding may repeat until its repeat time is over.
+    s.key(ctrl('b'), t);
+    s.key(ch('L'), t);
+    assert!(s.awaits_binding());
+    s.tick(t + Duration::from_millis(500));
+    assert!(!s.awaits_binding());
+}
+
+#[test]
 fn held_key_after_other_bindings_does_nothing() {
     let t = Instant::now();
     let mut s = new_session();
