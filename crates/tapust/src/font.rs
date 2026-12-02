@@ -176,9 +176,8 @@ pub fn default_family() -> &'static str {
     crate::theme::FONT_FAMILY
 }
 
-/// The bundled symbols, which DirectWrite's fallback does not take for the
-/// characters the terminal font lacks, as fontconfig's does on Unix.
-#[cfg(windows)]
+/// The bundled symbols (Nerd Fonts'), for the private use characters the
+/// terminal font lacks, before the system's fallback.
 const SYMBOLS_FAMILY: &str = "Symbols Nerd Font";
 
 /// Index of a face of the terminal font: regular, bold, italic, bold italic.
@@ -213,9 +212,7 @@ pub struct Loaded {
     /// The em size in pixels, as crossfont sets it in FreeType.
     pixels: f64,
     faces: [FontKey; 4],
-    /// The bundled symbols, for what the faces and DirectWrite's fallback
-    /// lack (Windows).
-    #[cfg(windows)]
+    /// The bundled symbols.
     symbols: Option<FontKey>,
     size: Size,
     pub cell_width: u32,
@@ -306,7 +303,6 @@ impl Loaded {
         let underline_thickness = metrics.underline_thickness.round().max(1.0) as i32;
         let underline_y = baseline - metrics.underline_position.round() as i32 - underline_thickness / 2;
         let strike_y = baseline - metrics.strikeout_position.round() as i32;
-        #[cfg(windows)]
         let symbols = rasterizer
             .load_font(&FontDesc::new(SYMBOLS_FAMILY, Style::Description { slant: Slant::Normal, weight: Weight::Normal }), size)
             .ok();
@@ -315,7 +311,6 @@ impl Loaded {
             family: family.to_owned(),
             pixels: f64::from(size.as_px()),
             faces: [regular, bold, italic, bold_italic],
-            #[cfg(windows)]
             symbols,
             size,
             cell_width,
@@ -330,8 +325,11 @@ impl Loaded {
     /// Rasterizes `ch` in `face`; a character missing from every font yields
     /// the replacement glyph.
     pub fn rasterize(&self, ch: char, face: Face) -> Option<Bitmap> {
-        let key = GlyphKey { font_key: self.faces[face], character: ch, size: self.size };
-        let found = self.rasterizer.borrow_mut().get_glyph(key);
+        let font_key = match self.symbols {
+            Some(symbols) if private_use(ch) && !self.has_char(ch) => symbols,
+            _ => self.faces[face],
+        };
+        let found = self.rasterizer.borrow_mut().get_glyph(GlyphKey { font_key, character: ch, size: self.size });
         let glyph = match found {
             Ok(glyph) => glyph,
             Err(crossfont::Error::MissingGlyph(missing)) => self.symbol(ch).unwrap_or(missing),
@@ -340,19 +338,43 @@ impl Loaded {
         Some(to_bitmap(glyph))
     }
 
-    /// `ch` from the bundled symbols, where the system's fallback does not
-    /// reach them.
-    #[cfg(windows)]
+    /// `ch` from the bundled symbols, which DirectWrite's fallback does not
+    /// reach.
     fn symbol(&self, ch: char) -> Option<RasterizedGlyph> {
         let key = GlyphKey { font_key: self.symbols?, character: ch, size: self.size };
         self.rasterizer.borrow_mut().get_glyph(key).ok()
     }
 
-    /// fontconfig's fallback has the bundled symbols already.
-    #[cfg(unix)]
-    fn symbol(&self, _: char) -> Option<RasterizedGlyph> {
-        None
+    /// Whether the terminal font itself, not a fallback, has `ch`: crossfont
+    /// tells only whether some font has it. Pango's fonts stay on the thread
+    /// that loads them, so this asks on the thread drawing.
+    fn has_char(&self, ch: char) -> bool {
+        use pangocairo::pango::prelude::{FontExt, FontMapExt};
+        let map = pangocairo::FontMap::default();
+        map.load_font(&map.create_context(), &self.description(0)).is_some_and(|font| font.has_char(ch))
     }
+
+    /// `face` of the terminal font for Pango.
+    fn description(&self, face: Face) -> pangocairo::pango::FontDescription {
+        use pangocairo::pango;
+        let mut desc = pango::FontDescription::new();
+        desc.set_family(&self.family);
+        desc.set_absolute_size(self.pixels * f64::from(pango::SCALE));
+        if face & 1 != 0 {
+            desc.set_weight(pango::Weight::Bold);
+        }
+        if face & 2 != 0 {
+            desc.set_style(pango::Style::Italic);
+        }
+        desc
+    }
+}
+
+/// A private use character means what a font's convention says, which for
+/// the terminal is Nerd Fonts': another font of the system's (FontAwesome,
+/// Segoe's icons) may draw something else at it.
+fn private_use(ch: char) -> bool {
+    matches!(ch, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
 }
 
 impl Loaded {
@@ -363,17 +385,8 @@ impl Loaded {
         use pangocairo::{cairo, pango};
         use pango::prelude::FontMapExt;
         let context = pangocairo::FontMap::default().create_context();
-        let mut desc = pango::FontDescription::new();
-        desc.set_family(&self.family);
-        desc.set_absolute_size(self.pixels * f64::from(pango::SCALE));
-        if face & 1 != 0 {
-            desc.set_weight(pango::Weight::Bold);
-        }
-        if face & 2 != 0 {
-            desc.set_style(pango::Style::Italic);
-        }
         let layout = pango::Layout::new(&context);
-        layout.set_font_description(Some(&desc));
+        layout.set_font_description(Some(&self.description(face)));
         layout.set_text(text);
         let (ink, _) = layout.pixel_extents();
         if ink.width() <= 0 || ink.height() <= 0 {
