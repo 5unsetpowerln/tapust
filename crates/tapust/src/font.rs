@@ -438,3 +438,29 @@ fn to_bitmap(glyph: RasterizedGlyph) -> Bitmap {
     };
     Bitmap { width, height, left: glyph.left, top: glyph.top, colored, rgba }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A private use character the terminal font lacks is the bundled
+    /// symbols' (Nerd Fonts'), whatever else the system has at it: a
+    /// FontAwesome installed on Linux has another house at U+F015.
+    #[test]
+    fn private_use_comes_from_the_bundled_symbols() {
+        register_embedded_fonts().unwrap();
+        let fonts = Fonts::new(default_family(), crate::theme::FONT_POINTS, 1.0).unwrap();
+        let symbols = fonts
+            .rasterizer
+            .borrow_mut()
+            .load_font(&FontDesc::new(SYMBOLS_FAMILY, Style::Description { slant: Slant::Normal, weight: Weight::Normal }), fonts.size)
+            .unwrap();
+        for ch in ['\u{F015}', '\u{F07B}', '\u{F0001}'] {
+            let drawn = fonts.rasterize(ch, face_for(false, false)).unwrap();
+            let key = GlyphKey { font_key: symbols, character: ch, size: fonts.size };
+            let bundled = to_bitmap(fonts.rasterizer.borrow_mut().get_glyph(key).unwrap());
+            let same = (drawn.width, drawn.height, &drawn.rgba) == (bundled.width, bundled.height, &bundled.rgba);
+            assert!(same, "{ch:?}: {}x{} drawn, {}x{} bundled", drawn.width, drawn.height, bundled.width, bundled.height);
+        }
+    }
+}
