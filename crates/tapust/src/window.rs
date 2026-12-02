@@ -268,6 +268,10 @@ pub struct Window {
     grab: Cell<Option<PaneId>>,
     /// The pane whose scrollbar the pointer is over.
     scrollbar_over: Cell<Option<PaneId>>,
+    /// The input method's cursor area last given: giving it commits the
+    /// text input's state, which mutter answers with the preedit again, so
+    /// an unchanged one is not given again (as GTK).
+    ime_area: Cell<Option<(i32, i32, u32, u32)>>,
     /// The tab bar's first shown tab, and the selected tab it last scrolled
     /// into view.
     tab_scroll: Cell<(usize, Option<u32>)>,
@@ -455,6 +459,7 @@ impl Window {
             drag: RefCell::new(None),
             grab: Cell::new(None),
             scrollbar_over: Cell::new(None),
+            ime_area: Cell::new(None),
             tab_scroll: Cell::new((0, None)),
             tab_ranges: RefCell::new(Vec::new()),
             active: Cell::new(false),
@@ -2118,7 +2123,9 @@ impl Window {
                     surface.set_preedit(None);
                 }
             }
-            Ime::Enabled => {}
+            // winit enables a text input without its cursor area: the next
+            // sync gives it again.
+            Ime::Enabled => self.ime_area.set(None),
         }
         self.dirty.set(true);
     }
@@ -2938,8 +2945,10 @@ impl Window {
             window.request_redraw();
         }
         if let Some(surface) = self.active_surface()
-            && let Some((x, y, w, h)) = surface.ime_area()
+            && let Some(area) = surface.ime_area()
+            && self.ime_area.replace(Some(area)) != Some(area)
         {
+            let (x, y, w, h) = area;
             window.set_ime_cursor_area(PhysicalPosition::new(x, y), PhysicalSize::new(w, h));
         }
         next
