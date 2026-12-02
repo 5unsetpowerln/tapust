@@ -446,13 +446,16 @@ pub struct DialogView<'a> {
 }
 
 /// A dialog in the window's middle: the heading, the body, the text box or
-/// the entry, the buttons at the bottom right.
-pub fn dialog(c: &mut Canvas, size: (u32, u32), view: &DialogView, colors: &Colors) {
+/// the entry, the buttons at the bottom right. Returns how far the text box
+/// scrolls.
+pub fn dialog(c: &mut Canvas, size: (u32, u32), view: &DialogView, colors: &Colors) -> usize {
     let (cw, ch) = c.cell;
     let cols = ((size.0 / cw).saturating_sub(6)).min(70) as u16;
     let inner = usize::from(cols.saturating_sub(2));
     let body = if view.body.is_empty() { Vec::new() } else { wrap(view.body, inner) };
-    let text_lines: Vec<&str> = view.text.map(|(t, _)| t.lines().collect()).unwrap_or_default();
+    // The text box wraps its lines, which an error's location makes long.
+    let text_width = inner.saturating_sub(2);
+    let text_lines: Vec<String> = view.text.map(|(t, _)| t.lines().flat_map(|line| wrap(line, text_width)).collect()).unwrap_or_default();
     let text_rows = if view.text.is_some() { (text_lines.len().max(1)).min(((size.1 / ch) as usize).saturating_sub(12).max(3)) } else { 0 };
     let mut rows = 2 + body.len() + 1;
     if view.entry.is_some() {
@@ -473,11 +476,13 @@ pub fn dialog(c: &mut Canvas, size: (u32, u32), view: &DialogView, colors: &Colo
         row += 1;
     }
     row += 1;
+    let max_scroll = text_lines.len().saturating_sub(text_rows);
     if let Some((_, scroll)) = view.text {
+        let scroll = scroll.min(max_scroll);
         for r in 0..text_rows as u16 {
             c.fill(grid, 1, row + r, cols - 2, colors.bg);
             if let Some(line) = text_lines.get(scroll + usize::from(r)) {
-                c.text(grid, 2, row + r, &truncate(line, inner.saturating_sub(2)), colors.fg, false);
+                c.text(grid, 2, row + r, line, colors.fg, false);
             }
         }
         row += text_rows as u16 + 1;
@@ -504,6 +509,7 @@ pub fn dialog(c: &mut Canvas, size: (u32, u32), view: &DialogView, colors: &Colo
         c.hit(r, Hit::Button(i));
         col += w + 1;
     }
+    max_scroll
 }
 
 /// A menu item.
@@ -578,7 +584,7 @@ pub fn search_box(c: &mut Canvas, pane: PaneId, rect: (i32, i32, u32, u32), entr
     let (cw, ch) = c.cell;
     let entry_cols = 22u16;
     let count_cols = 8u16;
-    let cols = entry_cols + count_cols + 7;
+    let cols = entry_cols + count_cols + 8;
     let pad = cw / 2;
     let w = u32::from(cols) * cw + 2 * pad;
     let x = rect.0 + rect.2 as i32 - w as i32 - cw as i32 + pad as i32;
@@ -593,7 +599,7 @@ pub fn search_box(c: &mut Canvas, pane: PaneId, rect: (i32, i32, u32, u32), entr
     c.text(grid, entry_cols + 1, 0, &count_text, colors.dim, false);
     let buttons = [("\u{2191}", Hit::SearchUp(pane)), ("\u{2193}", Hit::SearchDown(pane)), ("\u{d7}", Hit::SearchClose(pane))];
     for (i, (glyph, hit)) in buttons.into_iter().enumerate() {
-        let col = entry_cols + count_cols + 1 + 2 * i as u16;
+        let col = entry_cols + count_cols + 2 + 2 * i as u16;
         c.text(grid, col, 0, glyph, colors.fg, false);
         let r = c.cells_rect(grid, col, 0, 2, 1);
         c.hit(r, hit);

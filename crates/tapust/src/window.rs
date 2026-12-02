@@ -190,6 +190,8 @@ struct Dialog {
     /// tmux's incremental search: the pane's last search for C-s and C-r
     /// in an empty prompt.
     incremental: Option<String>,
+    /// How far the text box scrolls, as the last frame wrapped it.
+    text_max: usize,
 }
 
 /// What a list chooses from.
@@ -289,6 +291,7 @@ fn close_dialog(ask: Ask, heading: &str, body: &str) -> Dialog {
         focus: 0,
         cancel: "cancel",
         incremental: None,
+        text_max: 0,
     }
 }
 
@@ -310,6 +313,7 @@ fn prompt_dialog(ask: Ask, heading: &str, body: &str, text: &str) -> Dialog {
         focus: 1,
         cancel: "cancel",
         incremental: None,
+        text_max: 0,
     }
 }
 
@@ -1838,6 +1842,7 @@ impl Window {
             focus: 0,
             cancel: "cancel",
             incremental: None,
+            text_max: 0,
         };
         self.show_modal(Modal::Dialog(dialog));
     }
@@ -2221,9 +2226,9 @@ impl Window {
                     let back = shift || is(NamedKey::ArrowLeft);
                     d.focus = if back { (d.focus + n - 1) % n } else { (d.focus + 1) % n };
                 } else if d.text.is_some() && (is(NamedKey::ArrowDown) || is(NamedKey::ArrowUp)) {
-                    if let Some((text, scroll)) = &mut d.text {
-                        let lines = text.lines().count();
-                        *scroll = if is(NamedKey::ArrowDown) { (*scroll + 1).min(lines.saturating_sub(1)) } else { scroll.saturating_sub(1) };
+                    let max = d.text_max;
+                    if let Some((_, scroll)) = &mut d.text {
+                        *scroll = if is(NamedKey::ArrowDown) { (*scroll + 1).min(max) } else { scroll.saturating_sub(1) };
                     }
                 } else if let Some(entry) = &mut d.entry {
                     // tmux's incremental search: C-s and C-r go to the next
@@ -2360,6 +2365,7 @@ impl Window {
                     focus: 1,
                     cancel: "ignore",
                     incremental: None,
+                    text_max: 0,
                 };
                 self.show_modal(Modal::Dialog(dialog));
             }
@@ -2993,7 +2999,7 @@ impl Window {
                     buttons: &d.buttons,
                     focus: if d.entry.is_some() { d.buttons.len() - 1 } else { d.focus },
                 };
-                ui::dialog(&mut c, g.size, &view, colors);
+                d.text_max = ui::dialog(&mut c, g.size, &view, colors);
             }
             Modal::List(list) => {
                 let rows: Vec<Row> = list
