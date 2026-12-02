@@ -3,13 +3,13 @@
 //! key press finds its binding (Binding.Set.getEvent); and how the scrolling
 //! and font size bindings change the view.
 
-use gtk::prelude::*;
-use gtk::{gdk, glib};
 use term::{PromptMark, Terminal};
+use winit::event::KeyEvent;
+use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState as M, NamedKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use crate::selection;
-use Physical::{Evdev, Keyvals};
-use gdk::Key as K;
+use Physical::{Code, Named, Pad, PadBegin, PadChar};
 
 /// The font size never goes below this, nor above the size whose glyphs
 /// still fit the renderer's fixed glyph atlas in useful numbers.
@@ -62,98 +62,167 @@ pub struct Bound {
     pub consumed: bool,
 }
 
-type M = gdk::ModifierType;
-const BINDING_MODS: M = M::CONTROL_MASK.union(M::SHIFT_MASK).union(M::ALT_MASK).union(M::SUPER_MASK);
-/// The modifiers of a press: Caps Lock and Num Lock are none, Hyper and
-/// Meta are ones no trigger has.
-const HELD_MODS: M = BINDING_MODS.union(M::HYPER_MASK).union(M::META_MASK);
+/// The modifiers of a binding, which are all the modifiers a press has:
+/// Caps Lock and Num Lock are none.
+const BINDING_MODS: M = M::CONTROL.union(M::SHIFT).union(M::ALT).union(M::SUPER);
 
 /// A key press as the bindings see it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Press {
-    pub keyval: gdk::Key,
-    /// The hardware keycode, which the writing system keys bind by.
-    pub keycode: u32,
-    pub state: M,
-    /// The modifiers the layout used to make `keyval` (Shift for `+`).
+    /// The key the layout gives with Shift applied (`|`, `H`), not Ctrl.
+    pub key: Key,
+    /// The physical key, which the writing system keys bind by.
+    pub code: Option<KeyCode>,
+    pub location: KeyLocation,
+    pub mods: M,
+    /// The modifiers the layout used to make `key` (Shift for `+`).
     pub consumed: M,
     /// The character of the key in the current layout without modifiers
     /// (ghostty's unshifted_codepoint).
     pub unshifted: Option<char>,
 }
 
-impl Press {
-    /// The press `keys` is handling.
-    pub fn new(keys: &gtk::EventControllerKey, keyval: gdk::Key, keycode: u32, state: M) -> Press {
-        let event = keys.current_event().and_then(|e| e.downcast::<gdk::KeyEvent>().ok());
-        let consumed = event.as_ref().map_or(M::empty(), |e| e.consumed_modifiers());
-        let unshifted = event.and_then(|event| {
-            let layout = event.layout();
-            let keys = event.display()?.map_keycode(keycode)?;
-            let (_, keyval) = keys.into_iter().find(|(k, _)| k.group() as u32 == layout && k.level() == 0)?;
-            keyval.to_unicode()
-        });
-        Press { keyval, keycode, state, consumed, unshifted }
+/// The one character of a key, if it is one; Space is one.
+pub fn key_char(key: &Key) -> Option<char> {
+    match key {
+        Key::Character(s) => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(c),
+                _ => None,
+            }
+        }
+        Key::Named(NamedKey::Space) => Some(' '),
+        _ => None,
     }
 }
 
-/// How a physical key is recognized: by its keyvals where they do not
-/// depend on the layout, else by its evdev code (with its US character).
-#[derive(Clone, Copy, Debug)]
-enum Physical {
-    Keyvals(&'static [gdk::Key]),
-    Evdev(u32, char),
+impl Press {
+    /// The press of `event` with the modifiers `mods` held.
+    pub fn new(event: &KeyEvent, mods: M) -> Press {
+        let code = match event.physical_key {
+            winit::keyboard::PhysicalKey::Code(code) => Some(code),
+            winit::keyboard::PhysicalKey::Unidentified(_) => None,
+        };
+        let unshifted = key_char(&event.key_without_modifiers());
+        let typed = key_char(&event.logical_key);
+        // Shift made the character when it differs from the key's own.
+        let shifted = mods.shift_key() && typed.is_some() && typed != unshifted;
+        let consumed = if shifted { M::SHIFT } else { M::empty() };
+        Press { key: event.logical_key.clone(), code, location: event.location, mods: mods & BINDING_MODS, consumed, unshifted }
+    }
+
+    /// The character the key types, if it is one and not a control character.
+    pub fn char(&self) -> Option<char> {
+        key_char(&self.key).filter(|c| !c.is_control())
+    }
+
+    fn numpad(&self) -> bool {
+        self.location == KeyLocation::Numpad
+    }
 }
 
-/// ghostty's physical keys (input/key.zig, W3C code names in snake case)
-/// that a GDK key press can be told to be.
+/// How a physical key is recognized: the writing system keys by their
+/// physical code (with their US character), the others by the key the
+/// layout gives, on the keypad or not.
+#[derive(Clone, Copy, Debug)]
+enum Physical {
+    Code(KeyCode, char),
+    Named(NamedKey),
+    Pad(NamedKey),
+    PadChar(char),
+    /// The keypad's 5 without Num Lock, which winit names no key.
+    PadBegin,
+}
+
+impl Physical {
+    fn matches(self, press: &Press) -> bool {
+        match self {
+            Code(code, _) => press.code == Some(code),
+            Named(named) => press.key == Key::Named(named) && !press.numpad(),
+            Pad(named) => press.key == Key::Named(named) && press.numpad(),
+            PadChar(c) => press.numpad() && key_char(&press.key) == Some(c),
+            PadBegin => press.code == Some(KeyCode::Numpad5) && key_char(&press.key).is_none(),
+        }
+    }
+
+    /// The key's name in a shortcut label.
+    fn label(self) -> String {
+        match self {
+            Code(_, us) => us.to_uppercase().collect(),
+            Named(named) => named_label(named),
+            Pad(named) => format!("KP {}", named_label(named)),
+            PadChar(c) => format!("KP {c}"),
+            PadBegin => "KP Begin".to_owned(),
+        }
+    }
+}
+
+/// A named key as a shortcut label shows it.
+pub fn named_label(named: NamedKey) -> String {
+    match named {
+        NamedKey::ArrowUp => "Up".to_owned(),
+        NamedKey::ArrowDown => "Down".to_owned(),
+        NamedKey::ArrowLeft => "Left".to_owned(),
+        NamedKey::ArrowRight => "Right".to_owned(),
+        NamedKey::Enter => "Return".to_owned(),
+        NamedKey::ContextMenu => "Menu".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// ghostty's physical keys (input/key.zig, W3C code names in snake case).
 #[rustfmt::skip]
 const PHYSICAL: &[(&str, Physical)] = &[
-    ("backquote", Evdev(41, '`')), ("backslash", Evdev(43, '\\')), ("bracket_left", Evdev(26, '[')),
-    ("bracket_right", Evdev(27, ']')), ("comma", Evdev(51, ',')), ("digit_0", Evdev(11, '0')),
-    ("digit_1", Evdev(2, '1')), ("digit_2", Evdev(3, '2')), ("digit_3", Evdev(4, '3')), ("digit_4", Evdev(5, '4')),
-    ("digit_5", Evdev(6, '5')), ("digit_6", Evdev(7, '6')), ("digit_7", Evdev(8, '7')), ("digit_8", Evdev(9, '8')),
-    ("digit_9", Evdev(10, '9')), ("equal", Evdev(13, '=')), ("intl_backslash", Evdev(86, '<')),
-    ("intl_ro", Evdev(89, '\\')), ("intl_yen", Evdev(124, '\u{a5}')),
-    ("key_a", Evdev(30, 'a')), ("key_b", Evdev(48, 'b')), ("key_c", Evdev(46, 'c')), ("key_d", Evdev(32, 'd')),
-    ("key_e", Evdev(18, 'e')), ("key_f", Evdev(33, 'f')), ("key_g", Evdev(34, 'g')), ("key_h", Evdev(35, 'h')),
-    ("key_i", Evdev(23, 'i')), ("key_j", Evdev(36, 'j')), ("key_k", Evdev(37, 'k')), ("key_l", Evdev(38, 'l')),
-    ("key_m", Evdev(50, 'm')), ("key_n", Evdev(49, 'n')), ("key_o", Evdev(24, 'o')), ("key_p", Evdev(25, 'p')),
-    ("key_q", Evdev(16, 'q')), ("key_r", Evdev(19, 'r')), ("key_s", Evdev(31, 's')), ("key_t", Evdev(20, 't')),
-    ("key_u", Evdev(22, 'u')), ("key_v", Evdev(47, 'v')), ("key_w", Evdev(17, 'w')), ("key_x", Evdev(45, 'x')),
-    ("key_y", Evdev(21, 'y')), ("key_z", Evdev(44, 'z')), ("minus", Evdev(12, '-')), ("period", Evdev(52, '.')),
-    ("quote", Evdev(40, '\'')), ("semicolon", Evdev(39, ';')), ("slash", Evdev(53, '/')),
-    ("backspace", Keyvals(&[K::BackSpace])), ("caps_lock", Keyvals(&[K::Caps_Lock])),
-    ("context_menu", Keyvals(&[K::Menu])), ("enter", Keyvals(&[K::Return])), ("space", Keyvals(&[K::space])),
-    ("tab", Keyvals(&[K::Tab, K::ISO_Left_Tab])), ("delete", Keyvals(&[K::Delete])), ("end", Keyvals(&[K::End])),
-    ("help", Keyvals(&[K::Help])), ("home", Keyvals(&[K::Home])), ("insert", Keyvals(&[K::Insert])),
-    ("page_down", Keyvals(&[K::Page_Down])), ("page_up", Keyvals(&[K::Page_Up])),
-    ("arrow_down", Keyvals(&[K::Down])), ("arrow_left", Keyvals(&[K::Left])), ("arrow_right", Keyvals(&[K::Right])),
-    ("arrow_up", Keyvals(&[K::Up])), ("num_lock", Keyvals(&[K::Num_Lock])),
-    ("numpad_0", Keyvals(&[K::KP_0])), ("numpad_1", Keyvals(&[K::KP_1])), ("numpad_2", Keyvals(&[K::KP_2])),
-    ("numpad_3", Keyvals(&[K::KP_3])), ("numpad_4", Keyvals(&[K::KP_4])), ("numpad_5", Keyvals(&[K::KP_5])),
-    ("numpad_6", Keyvals(&[K::KP_6])), ("numpad_7", Keyvals(&[K::KP_7])), ("numpad_8", Keyvals(&[K::KP_8])),
-    ("numpad_9", Keyvals(&[K::KP_9])), ("numpad_add", Keyvals(&[K::KP_Add])),
-    ("numpad_decimal", Keyvals(&[K::KP_Decimal])), ("numpad_divide", Keyvals(&[K::KP_Divide])),
-    ("numpad_enter", Keyvals(&[K::KP_Enter])), ("numpad_equal", Keyvals(&[K::KP_Equal])),
-    ("numpad_multiply", Keyvals(&[K::KP_Multiply])), ("numpad_subtract", Keyvals(&[K::KP_Subtract])),
-    ("numpad_separator", Keyvals(&[K::KP_Separator])), ("numpad_up", Keyvals(&[K::KP_Up])),
-    ("numpad_down", Keyvals(&[K::KP_Down])), ("numpad_right", Keyvals(&[K::KP_Right])),
-    ("numpad_left", Keyvals(&[K::KP_Left])), ("numpad_begin", Keyvals(&[K::KP_Begin])),
-    ("numpad_home", Keyvals(&[K::KP_Home])), ("numpad_end", Keyvals(&[K::KP_End])),
-    ("numpad_insert", Keyvals(&[K::KP_Insert])), ("numpad_delete", Keyvals(&[K::KP_Delete])),
-    ("numpad_page_up", Keyvals(&[K::KP_Page_Up])), ("numpad_page_down", Keyvals(&[K::KP_Page_Down])),
-    ("escape", Keyvals(&[K::Escape])), ("f1", Keyvals(&[K::F1])), ("f2", Keyvals(&[K::F2])),
-    ("f3", Keyvals(&[K::F3])), ("f4", Keyvals(&[K::F4])), ("f5", Keyvals(&[K::F5])), ("f6", Keyvals(&[K::F6])),
-    ("f7", Keyvals(&[K::F7])), ("f8", Keyvals(&[K::F8])), ("f9", Keyvals(&[K::F9])), ("f10", Keyvals(&[K::F10])),
-    ("f11", Keyvals(&[K::F11])), ("f12", Keyvals(&[K::F12])), ("f13", Keyvals(&[K::F13])),
-    ("f14", Keyvals(&[K::F14])), ("f15", Keyvals(&[K::F15])), ("f16", Keyvals(&[K::F16])),
-    ("f17", Keyvals(&[K::F17])), ("f18", Keyvals(&[K::F18])), ("f19", Keyvals(&[K::F19])),
-    ("f20", Keyvals(&[K::F20])), ("f21", Keyvals(&[K::F21])), ("f22", Keyvals(&[K::F22])),
-    ("f23", Keyvals(&[K::F23])), ("f24", Keyvals(&[K::F24])), ("f25", Keyvals(&[K::F25])),
-    ("print_screen", Keyvals(&[K::Print])), ("scroll_lock", Keyvals(&[K::Scroll_Lock])),
-    ("pause", Keyvals(&[K::Pause])), ("copy", Keyvals(&[K::Copy])), ("cut", Keyvals(&[K::Cut])),
-    ("paste", Keyvals(&[K::Paste])),
+    ("backquote", Code(KeyCode::Backquote, '`')), ("backslash", Code(KeyCode::Backslash, '\\')),
+    ("bracket_left", Code(KeyCode::BracketLeft, '[')), ("bracket_right", Code(KeyCode::BracketRight, ']')),
+    ("comma", Code(KeyCode::Comma, ',')), ("digit_0", Code(KeyCode::Digit0, '0')),
+    ("digit_1", Code(KeyCode::Digit1, '1')), ("digit_2", Code(KeyCode::Digit2, '2')), ("digit_3", Code(KeyCode::Digit3, '3')),
+    ("digit_4", Code(KeyCode::Digit4, '4')), ("digit_5", Code(KeyCode::Digit5, '5')), ("digit_6", Code(KeyCode::Digit6, '6')),
+    ("digit_7", Code(KeyCode::Digit7, '7')), ("digit_8", Code(KeyCode::Digit8, '8')), ("digit_9", Code(KeyCode::Digit9, '9')),
+    ("equal", Code(KeyCode::Equal, '=')), ("intl_backslash", Code(KeyCode::IntlBackslash, '<')),
+    ("intl_ro", Code(KeyCode::IntlRo, '\\')), ("intl_yen", Code(KeyCode::IntlYen, '\u{a5}')),
+    ("key_a", Code(KeyCode::KeyA, 'a')), ("key_b", Code(KeyCode::KeyB, 'b')), ("key_c", Code(KeyCode::KeyC, 'c')),
+    ("key_d", Code(KeyCode::KeyD, 'd')), ("key_e", Code(KeyCode::KeyE, 'e')), ("key_f", Code(KeyCode::KeyF, 'f')),
+    ("key_g", Code(KeyCode::KeyG, 'g')), ("key_h", Code(KeyCode::KeyH, 'h')), ("key_i", Code(KeyCode::KeyI, 'i')),
+    ("key_j", Code(KeyCode::KeyJ, 'j')), ("key_k", Code(KeyCode::KeyK, 'k')), ("key_l", Code(KeyCode::KeyL, 'l')),
+    ("key_m", Code(KeyCode::KeyM, 'm')), ("key_n", Code(KeyCode::KeyN, 'n')), ("key_o", Code(KeyCode::KeyO, 'o')),
+    ("key_p", Code(KeyCode::KeyP, 'p')), ("key_q", Code(KeyCode::KeyQ, 'q')), ("key_r", Code(KeyCode::KeyR, 'r')),
+    ("key_s", Code(KeyCode::KeyS, 's')), ("key_t", Code(KeyCode::KeyT, 't')), ("key_u", Code(KeyCode::KeyU, 'u')),
+    ("key_v", Code(KeyCode::KeyV, 'v')), ("key_w", Code(KeyCode::KeyW, 'w')), ("key_x", Code(KeyCode::KeyX, 'x')),
+    ("key_y", Code(KeyCode::KeyY, 'y')), ("key_z", Code(KeyCode::KeyZ, 'z')), ("minus", Code(KeyCode::Minus, '-')),
+    ("period", Code(KeyCode::Period, '.')), ("quote", Code(KeyCode::Quote, '\'')),
+    ("semicolon", Code(KeyCode::Semicolon, ';')), ("slash", Code(KeyCode::Slash, '/')),
+    ("backspace", Named(NamedKey::Backspace)), ("caps_lock", Named(NamedKey::CapsLock)),
+    ("context_menu", Named(NamedKey::ContextMenu)), ("enter", Named(NamedKey::Enter)), ("space", Named(NamedKey::Space)),
+    ("tab", Named(NamedKey::Tab)), ("delete", Named(NamedKey::Delete)), ("end", Named(NamedKey::End)),
+    ("help", Named(NamedKey::Help)), ("home", Named(NamedKey::Home)), ("insert", Named(NamedKey::Insert)),
+    ("page_down", Named(NamedKey::PageDown)), ("page_up", Named(NamedKey::PageUp)),
+    ("arrow_down", Named(NamedKey::ArrowDown)), ("arrow_left", Named(NamedKey::ArrowLeft)),
+    ("arrow_right", Named(NamedKey::ArrowRight)), ("arrow_up", Named(NamedKey::ArrowUp)),
+    ("num_lock", Named(NamedKey::NumLock)),
+    ("numpad_0", PadChar('0')), ("numpad_1", PadChar('1')), ("numpad_2", PadChar('2')), ("numpad_3", PadChar('3')),
+    ("numpad_4", PadChar('4')), ("numpad_5", PadChar('5')), ("numpad_6", PadChar('6')), ("numpad_7", PadChar('7')),
+    ("numpad_8", PadChar('8')), ("numpad_9", PadChar('9')), ("numpad_add", PadChar('+')),
+    ("numpad_decimal", PadChar('.')), ("numpad_divide", PadChar('/')), ("numpad_enter", Pad(NamedKey::Enter)),
+    ("numpad_equal", PadChar('=')), ("numpad_multiply", PadChar('*')), ("numpad_subtract", PadChar('-')),
+    ("numpad_separator", PadChar(',')), ("numpad_up", Pad(NamedKey::ArrowUp)),
+    ("numpad_down", Pad(NamedKey::ArrowDown)), ("numpad_right", Pad(NamedKey::ArrowRight)),
+    ("numpad_left", Pad(NamedKey::ArrowLeft)), ("numpad_begin", PadBegin),
+    ("numpad_home", Pad(NamedKey::Home)), ("numpad_end", Pad(NamedKey::End)),
+    ("numpad_insert", Pad(NamedKey::Insert)), ("numpad_delete", Pad(NamedKey::Delete)),
+    ("numpad_page_up", Pad(NamedKey::PageUp)), ("numpad_page_down", Pad(NamedKey::PageDown)),
+    ("escape", Named(NamedKey::Escape)), ("f1", Named(NamedKey::F1)), ("f2", Named(NamedKey::F2)),
+    ("f3", Named(NamedKey::F3)), ("f4", Named(NamedKey::F4)), ("f5", Named(NamedKey::F5)), ("f6", Named(NamedKey::F6)),
+    ("f7", Named(NamedKey::F7)), ("f8", Named(NamedKey::F8)), ("f9", Named(NamedKey::F9)), ("f10", Named(NamedKey::F10)),
+    ("f11", Named(NamedKey::F11)), ("f12", Named(NamedKey::F12)), ("f13", Named(NamedKey::F13)),
+    ("f14", Named(NamedKey::F14)), ("f15", Named(NamedKey::F15)), ("f16", Named(NamedKey::F16)),
+    ("f17", Named(NamedKey::F17)), ("f18", Named(NamedKey::F18)), ("f19", Named(NamedKey::F19)),
+    ("f20", Named(NamedKey::F20)), ("f21", Named(NamedKey::F21)), ("f22", Named(NamedKey::F22)),
+    ("f23", Named(NamedKey::F23)), ("f24", Named(NamedKey::F24)), ("f25", Named(NamedKey::F25)),
+    ("print_screen", Named(NamedKey::PrintScreen)), ("scroll_lock", Named(NamedKey::ScrollLock)),
+    ("pause", Named(NamedKey::Pause)), ("copy", Named(NamedKey::Copy)), ("cut", Named(NamedKey::Cut)),
+    ("paste", Named(NamedKey::Paste)),
 ];
 
 /// ghostty 1.1's key names that still work (backwards_compatible_keys).
@@ -224,6 +293,20 @@ fn from_w3c(code: &str) -> Option<usize> {
     physical(&name)
 }
 
+/// Modifiers as a shortcut label starts with them, "Shift+Ctrl+".
+pub fn mods_label(mods: M) -> String {
+    let names = [(M::SHIFT, "Shift+"), (M::CONTROL, "Ctrl+"), (M::ALT, "Alt+"), (M::SUPER, "Super+")];
+    names.iter().filter(|(m, _)| mods.contains(*m)).map(|(_, name)| *name).collect()
+}
+
+/// A character as a shortcut label names it.
+pub fn char_label(c: char) -> String {
+    match c {
+        ' ' => "Space".to_owned(),
+        c => c.to_uppercase().collect(),
+    }
+}
+
 impl Trigger {
     /// ghostty's Trigger.parse: `+`-separated modifiers (or their aliases)
     /// and one key, a physical key's name or a character; `+` alone (an
@@ -235,10 +318,10 @@ impl Trigger {
             let part;
             (part, rest) = rest.split_once('+').unwrap_or((rest, ""));
             let modifier = match part {
-                "shift" => Some(M::SHIFT_MASK),
-                "ctrl" | "control" => Some(M::CONTROL_MASK),
-                "alt" | "opt" | "option" => Some(M::ALT_MASK),
-                "super" | "cmd" | "command" => Some(M::SUPER_MASK),
+                "shift" => Some(M::SHIFT),
+                "ctrl" | "control" => Some(M::CONTROL),
+                "alt" | "opt" | "option" => Some(M::ALT),
+                "super" | "cmd" | "command" => Some(M::SUPER),
                 _ => None,
             };
             if let Some(m) = modifier {
@@ -268,35 +351,14 @@ impl Trigger {
         Some(Trigger { mods, key: key? })
     }
 
-    /// The trigger as a GTK accelerator for AdwShortcutLabel.
-    pub fn accelerator(&self) -> String {
-        let mut accel = String::new();
-        let names = [
-            (M::SHIFT_MASK, "<Shift>"),
-            (M::CONTROL_MASK, "<Control>"),
-            (M::ALT_MASK, "<Alt>"),
-            (M::SUPER_MASK, "<Super>"),
-        ];
-        for (mask, name) in names {
-            if self.mods.contains(mask) {
-                accel.push_str(name);
-            }
-        }
+    /// The trigger as a shortcut label, "Shift+Ctrl+C".
+    pub fn label(&self) -> String {
         let key = match self.key {
-            TriggerKey::Char(c) => key_of(c),
-            TriggerKey::Physical(i) => match PHYSICAL[i].1 {
-                Keyvals(keys) => keys[0],
-                Evdev(_, c) => key_of(c),
-            },
+            TriggerKey::Char(c) => char_label(c),
+            TriggerKey::Physical(i) => PHYSICAL[i].1.label(),
         };
-        accel + &key.name().map(String::from).unwrap_or_default()
+        mods_label(self.mods) + &key
     }
-}
-
-/// The GDK key that types `c`.
-pub fn key_of(c: char) -> gdk::Key {
-    // A keyval is any u32: from_glib cannot make an invalid Key.
-    unsafe { glib::translate::from_glib(gdk::unicode_to_keyval(u32::from(c))) }
 }
 
 /// What ghostty's Action.parse makes of the actions tapust has; `None`
@@ -422,21 +484,16 @@ impl Keybinds {
     /// without the Shift (ctrl++ is ctrl+shift+= on a US layout); a letter's
     /// Shift counts (ctrl+a is not ctrl+shift+a).
     pub fn lookup(&self, press: &Press) -> Option<Bound> {
-        let held = press.state & HELD_MODS;
+        let held = press.mods;
         let find = |matches: &dyn Fn(&Trigger) -> bool| self.0.iter().rev().find(|(t, _)| matches(t)).map(|(_, b)| *b);
         let physical = |t: &Trigger| {
-            t.mods == held
-                && matches!(t.key, TriggerKey::Physical(i) if match PHYSICAL[i].1 {
-                    Keyvals(keys) => keys.contains(&press.keyval),
-                    // GDK's keycodes on Linux are evdev's plus 8.
-                    Evdev(code, _) => press.keycode == code + 8,
-                })
+            t.mods == held && matches!(t.key, TriggerKey::Physical(i) if PHYSICAL[i].1.matches(press))
         };
-        let typed = press.keyval.to_unicode().filter(|c| !c.is_control());
+        let typed = press.char();
         let by_typed = |c: char| {
             let key = TriggerKey::Char(fold(c));
-            let shifted = press.consumed.contains(M::SHIFT_MASK) && !c.is_lowercase() && !c.is_uppercase();
-            let unshifted = held.difference(M::SHIFT_MASK);
+            let shifted = press.consumed.contains(M::SHIFT) && !c.is_lowercase() && !c.is_uppercase();
+            let unshifted = held.difference(M::SHIFT);
             find(&|t: &Trigger| t.key == key && t.mods == held)
                 .or_else(|| find(&|t: &Trigger| shifted && t.key == key && t.mods == unshifted))
         };
@@ -501,30 +558,44 @@ fn prompt_line(term: &Terminal, top: u64, up: bool) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use gdk::Key as K;
-    use gdk::ModifierType as M;
 
-    const CTRL: M = M::CONTROL_MASK;
-    const SHIFT: M = M::SHIFT_MASK;
+    const CTRL: M = M::CONTROL;
+    const SHIFT: M = M::SHIFT;
 
     fn ctrl_shift() -> M {
         CTRL | SHIFT
     }
 
-    /// The default binding of a press without its hardware keycode or
-    /// unshifted character.
-    fn binding(keyval: gdk::Key, state: M) -> Option<Binding> {
-        bound(&Keybinds::default(), keyval, state).map(|b| b.binding)
+    pub fn ch(s: &str) -> Key {
+        Key::Character(s.into())
     }
 
-    fn bound(keybinds: &Keybinds, keyval: gdk::Key, state: M) -> Option<Bound> {
-        keybinds.lookup(&Press { keyval, keycode: 0, state, consumed: M::empty(), unshifted: None })
+    pub fn named(n: NamedKey) -> Key {
+        Key::Named(n)
     }
 
-    fn performable(keyval: gdk::Key, state: M) -> bool {
-        bound(&Keybinds::default(), keyval, state).unwrap().performable
+    /// A press without its physical key or unshifted character.
+    pub fn press(key: Key, mods: M) -> Press {
+        Press { key, code: None, location: KeyLocation::Standard, mods, consumed: M::empty(), unshifted: None }
+    }
+
+    /// A press on the keypad.
+    fn pad(key: Key, mods: M) -> Press {
+        Press { location: KeyLocation::Numpad, ..press(key, mods) }
+    }
+
+    fn binding(press: Press) -> Option<Binding> {
+        Keybinds::default().lookup(&press).map(|b| b.binding)
+    }
+
+    fn bound(keybinds: &Keybinds, key: Key, mods: M) -> Option<Bound> {
+        keybinds.lookup(&press(key, mods))
+    }
+
+    fn performable(key: Key, mods: M) -> bool {
+        bound(&Keybinds::default(), key, mods).unwrap().performable
     }
 
     const PREVIOUS_PROMPT: Binding = Binding::Scroll(Scroll::Prompt(-1));
@@ -533,72 +604,71 @@ mod tests {
     #[test]
     fn clipboard_keys() {
         let paste = Some(Binding::Paste { primary: false });
-        assert_eq!(binding(K::C, ctrl_shift()), Some(Binding::Copy));
-        assert!(performable(K::C, ctrl_shift()));
-        assert_eq!(binding(K::c, ctrl_shift()), Some(Binding::Copy));
-        assert_eq!(binding(K::Insert, CTRL), Some(Binding::Copy));
-        assert!(!performable(K::Insert, CTRL));
-        assert_eq!(binding(K::KP_Insert, CTRL), Some(Binding::Copy));
-        assert_eq!(binding(K::Copy, M::empty()), Some(Binding::Copy));
-        assert_eq!(binding(K::V, ctrl_shift()), paste);
-        assert_eq!(binding(K::Paste, M::empty()), paste);
-        assert_eq!(binding(K::Insert, SHIFT), Some(Binding::Paste { primary: true }));
-        assert_eq!(binding(K::KP_Insert, SHIFT), Some(Binding::Paste { primary: true }));
-        // Caps Lock is not a modifier of a binding.
-        assert_eq!(binding(K::c, ctrl_shift() | M::LOCK_MASK), Some(Binding::Copy));
+        let insert = || named(NamedKey::Insert);
+        assert_eq!(binding(press(ch("C"), ctrl_shift())), Some(Binding::Copy));
+        assert!(performable(ch("C"), ctrl_shift()));
+        assert_eq!(binding(press(ch("c"), ctrl_shift())), Some(Binding::Copy));
+        assert_eq!(binding(press(insert(), CTRL)), Some(Binding::Copy));
+        assert!(!performable(insert(), CTRL));
+        assert_eq!(binding(pad(insert(), CTRL)), Some(Binding::Copy));
+        assert_eq!(binding(press(named(NamedKey::Copy), M::empty())), Some(Binding::Copy));
+        assert_eq!(binding(press(ch("V"), ctrl_shift())), paste);
+        assert_eq!(binding(press(named(NamedKey::Paste), M::empty())), paste);
+        assert_eq!(binding(press(insert(), SHIFT)), Some(Binding::Paste { primary: true }));
+        assert_eq!(binding(pad(insert(), SHIFT)), Some(Binding::Paste { primary: true }));
         // ctrl+c, the tmux prefix and other modifiers stay with the program.
-        assert_eq!(binding(K::c, CTRL), None);
-        assert_eq!(binding(K::b, CTRL), None);
-        assert_eq!(binding(K::C, ctrl_shift() | M::ALT_MASK), None);
-        assert_eq!(binding(K::C, ctrl_shift() | M::HYPER_MASK), None);
-        assert_eq!(binding(K::Insert, M::empty()), None);
-        assert_eq!(binding(K::Copy, CTRL), None);
+        assert_eq!(binding(press(ch("c"), CTRL)), None);
+        assert_eq!(binding(press(ch("b"), CTRL)), None);
+        assert_eq!(binding(press(ch("C"), ctrl_shift() | M::ALT)), None);
+        assert_eq!(binding(press(ch("C"), ctrl_shift() | M::SUPER)), None);
+        assert_eq!(binding(press(insert(), M::empty())), None);
+        assert_eq!(binding(press(named(NamedKey::Copy), CTRL)), None);
     }
 
     #[test]
     fn view_and_selection_keys() {
-        assert_eq!(binding(K::Page_Up, SHIFT), Some(Binding::Scroll(Scroll::PageUp)));
-        assert_eq!(binding(K::Page_Down, SHIFT), Some(Binding::Scroll(Scroll::PageDown)));
-        assert_eq!(binding(K::Home, SHIFT), Some(Binding::Scroll(Scroll::Top)));
-        assert_eq!(binding(K::End, SHIFT), Some(Binding::Scroll(Scroll::Bottom)));
-        assert_eq!(binding(K::Up, ctrl_shift()), Some(PREVIOUS_PROMPT));
-        assert_eq!(binding(K::Down, ctrl_shift()), Some(NEXT_PROMPT));
-        assert_eq!(binding(K::A, ctrl_shift()), Some(Binding::SelectAll));
-        assert_eq!(binding(K::F, ctrl_shift()), Some(Binding::StartSearch));
-        assert_eq!(binding(K::P, ctrl_shift()), Some(Binding::ToggleCommandPalette));
-        assert_eq!(binding(K::p, CTRL), None);
-        assert_eq!(binding(K::Page_Up, M::empty()), None);
-        assert_eq!(binding(K::Page_Up, CTRL), None);
-        assert_eq!(binding(K::KP_Page_Up, SHIFT), None);
-        assert_eq!(binding(K::Up, SHIFT), None);
-        assert_eq!(binding(K::a, CTRL), None);
+        let key = |n| press(named(n), SHIFT);
+        assert_eq!(binding(key(NamedKey::PageUp)), Some(Binding::Scroll(Scroll::PageUp)));
+        assert_eq!(binding(key(NamedKey::PageDown)), Some(Binding::Scroll(Scroll::PageDown)));
+        assert_eq!(binding(key(NamedKey::Home)), Some(Binding::Scroll(Scroll::Top)));
+        assert_eq!(binding(key(NamedKey::End)), Some(Binding::Scroll(Scroll::Bottom)));
+        assert_eq!(binding(press(named(NamedKey::ArrowUp), ctrl_shift())), Some(PREVIOUS_PROMPT));
+        assert_eq!(binding(press(named(NamedKey::ArrowDown), ctrl_shift())), Some(NEXT_PROMPT));
+        assert_eq!(binding(press(ch("A"), ctrl_shift())), Some(Binding::SelectAll));
+        assert_eq!(binding(press(ch("F"), ctrl_shift())), Some(Binding::StartSearch));
+        assert_eq!(binding(press(ch("P"), ctrl_shift())), Some(Binding::ToggleCommandPalette));
+        assert_eq!(binding(press(ch("p"), CTRL)), None);
+        assert_eq!(binding(press(named(NamedKey::PageUp), M::empty())), None);
+        assert_eq!(binding(press(named(NamedKey::PageUp), CTRL)), None);
+        assert_eq!(binding(pad(named(NamedKey::PageUp), SHIFT)), None);
+        assert_eq!(binding(press(named(NamedKey::ArrowUp), SHIFT)), None);
+        assert_eq!(binding(press(ch("a"), CTRL)), None);
     }
 
-    /// A press whose keyval the layout made with Shift.
-    fn shifted(keyval: gdk::Key, state: M) -> Option<Binding> {
-        let press = Press { keyval, keycode: 0, state, consumed: SHIFT, unshifted: None };
-        Keybinds::default().lookup(&press).map(|b| b.binding)
+    /// A press whose character the layout made with Shift.
+    fn shifted(key: Key, mods: M) -> Option<Binding> {
+        binding(Press { consumed: SHIFT, ..press(key, mods) })
     }
 
     #[test]
     fn font_size_keys_go_by_the_character_typed() {
         let increase = Some(Binding::FontSize(FontSize::Increase(1.0)));
-        assert_eq!(binding(K::equal, CTRL), increase);
-        assert_eq!(binding(K::plus, CTRL), increase);
-        assert_eq!(shifted(K::plus, ctrl_shift()), increase);
-        assert_eq!(binding(K::plus, ctrl_shift()), None);
-        assert_eq!(binding(K::KP_Add, CTRL), increase);
-        assert_eq!(binding(K::minus, CTRL), Some(Binding::FontSize(FontSize::Decrease(1.0))));
-        assert_eq!(binding(K::KP_Subtract, CTRL), Some(Binding::FontSize(FontSize::Decrease(1.0))));
-        assert_eq!(binding(K::_0, CTRL), Some(Binding::FontSize(FontSize::Reset)));
-        assert_eq!(binding(K::equal, M::empty()), None);
-        assert_eq!(binding(K::equal, CTRL | M::ALT_MASK), None);
+        assert_eq!(binding(press(ch("="), CTRL)), increase);
+        assert_eq!(binding(press(ch("+"), CTRL)), increase);
+        assert_eq!(shifted(ch("+"), ctrl_shift()), increase);
+        assert_eq!(binding(press(ch("+"), ctrl_shift())), None);
+        assert_eq!(binding(pad(ch("+"), CTRL)), increase);
+        assert_eq!(binding(press(ch("-"), CTRL)), Some(Binding::FontSize(FontSize::Decrease(1.0))));
+        assert_eq!(binding(pad(ch("-"), CTRL)), Some(Binding::FontSize(FontSize::Decrease(1.0))));
+        assert_eq!(binding(press(ch("0"), CTRL)), Some(Binding::FontSize(FontSize::Reset)));
+        assert_eq!(binding(press(ch("="), M::empty())), None);
+        assert_eq!(binding(press(ch("="), CTRL | M::ALT)), None);
         // ctrl+shift+- types `_` (C-_ for the program), ctrl+shift+0 `)`.
-        assert_eq!(shifted(K::underscore, ctrl_shift()), None);
-        assert_eq!(shifted(K::parenright, ctrl_shift()), None);
+        assert_eq!(shifted(ch("_"), ctrl_shift()), None);
+        assert_eq!(shifted(ch(")"), ctrl_shift()), None);
         // Shift typing a letter is no Shift to leave out.
-        assert_eq!(shifted(K::C, ctrl_shift()), Some(Binding::Copy));
-        assert_eq!(shifted(K::P, ctrl_shift()), Some(Binding::ToggleCommandPalette));
+        assert_eq!(shifted(ch("C"), ctrl_shift()), Some(Binding::Copy));
+        assert_eq!(shifted(ch("P"), ctrl_shift()), Some(Binding::ToggleCommandPalette));
     }
 
     /// ctrl+, opens the configuration and ctrl+shift+, reloads it: on a US
@@ -607,15 +677,16 @@ mod tests {
     #[test]
     fn configuration_keys() {
         let keybinds = Keybinds::default();
-        let press = |keyval, state, unshifted| {
-            keybinds.lookup(&Press { keyval, keycode: 59, state, consumed: M::empty(), unshifted }).map(|b| b.binding)
+        let press = |c: &str, mods, unshifted| {
+            let press = Press { code: Some(KeyCode::Comma), unshifted, ..press(ch(c), mods) };
+            keybinds.lookup(&press).map(|b| b.binding)
         };
-        assert_eq!(press(K::comma, CTRL, Some(',')), Some(Binding::OpenConfig { new_window: false }));
-        assert_eq!(press(K::less, ctrl_shift(), Some(',')), Some(Binding::ReloadConfig));
+        assert_eq!(press(",", CTRL, Some(',')), Some(Binding::OpenConfig { new_window: false }));
+        assert_eq!(press("<", ctrl_shift(), Some(',')), Some(Binding::ReloadConfig));
         // A layout whose comma key types a comma with Shift too.
-        assert_eq!(press(K::comma, ctrl_shift(), Some(',')), Some(Binding::ReloadConfig));
-        assert_eq!(press(K::less, CTRL, Some('<')), None);
-        assert_eq!(press(K::comma, M::empty(), Some(',')), None);
+        assert_eq!(press(",", ctrl_shift(), Some(',')), Some(Binding::ReloadConfig));
+        assert_eq!(press("<", CTRL, Some('<')), None);
+        assert_eq!(press(",", M::empty(), Some(',')), None);
     }
 
     fn keybinds(entries: &[&str]) -> Keybinds {
@@ -639,7 +710,7 @@ mod tests {
         assert_eq!(Trigger::parse("ctrl+plus"), char_key(CTRL, '+'));
         assert_eq!(Trigger::parse("ctrl+\u{e9}"), char_key(CTRL, '\u{e9}'));
         assert_eq!(Trigger::parse("ctrl+\u{c9}"), char_key(CTRL, '\u{e9}'));
-        assert_eq!(Trigger::parse("option+command+f5"), physical_key(M::ALT_MASK | M::SUPER_MASK, "f5"));
+        assert_eq!(Trigger::parse("option+command+f5"), physical_key(M::ALT | M::SUPER, "f5"));
         assert_eq!(Trigger::parse("KeyA"), physical_key(M::empty(), "key_a"));
         assert_eq!(Trigger::parse("shift+ArrowUp"), physical_key(SHIFT, "arrow_up"));
         assert_eq!(Trigger::parse("up"), physical_key(M::empty(), "arrow_up"));
@@ -654,13 +725,14 @@ mod tests {
     /// leaves them to the terminal unless the configuration binds them.
     #[test]
     fn tabs_are_switched_by_configured_keys_only() {
-        assert_eq!(bound(&Keybinds::default(), K::Page_Up, CTRL), None);
-        assert_eq!(bound(&Keybinds::default(), K::Page_Down, CTRL), None);
+        let (up, down) = (named(NamedKey::PageUp), named(NamedKey::PageDown));
+        assert_eq!(bound(&Keybinds::default(), up.clone(), CTRL), None);
+        assert_eq!(bound(&Keybinds::default(), down.clone(), CTRL), None);
         let k = keybinds(&["ctrl+page_up=previous_tab", "performable:ctrl+page_down=next_tab"]);
         let previous = Bound { binding: Binding::Tab { next: false }, performable: false, consumed: true };
-        assert_eq!(bound(&k, K::Page_Up, CTRL), Some(previous));
+        assert_eq!(bound(&k, up, CTRL), Some(previous));
         let next = Bound { binding: Binding::Tab { next: true }, performable: true, consumed: true };
-        assert_eq!(bound(&k, K::Page_Down, CTRL), Some(next));
+        assert_eq!(bound(&k, down, CTRL), Some(next));
         assert_eq!(parse_action("next_tab:1"), None);
     }
 
@@ -674,22 +746,22 @@ mod tests {
             "ctrl+==increase_font_size:2.5",
             "alt+f1=open_config:new_window",
         ]);
-        let get = |keyval, state| bound(&k, keyval, state);
-        assert_eq!(get(K::K, ctrl_shift()).map(|b| b.binding), Some(Binding::Scroll(Scroll::PageUp)));
-        assert_eq!(get(K::C, ctrl_shift()), None);
-        let jump = get(K::J, ctrl_shift()).unwrap();
+        let get = |key, mods| bound(&k, key, mods);
+        assert_eq!(get(ch("K"), ctrl_shift()).map(|b| b.binding), Some(Binding::Scroll(Scroll::PageUp)));
+        assert_eq!(get(ch("C"), ctrl_shift()), None);
+        let jump = get(ch("J"), ctrl_shift()).unwrap();
         let flags = (jump.binding, jump.consumed, jump.performable);
         assert_eq!(flags, (Binding::Scroll(Scroll::Prompt(-3)), false, false));
-        assert_eq!(get(K::V, ctrl_shift()), Some(Bound { binding: Binding::Copy, performable: true, consumed: true }));
-        assert_eq!(get(K::equal, CTRL).map(|b| b.binding), Some(Binding::FontSize(FontSize::Increase(2.5))));
-        assert_eq!(get(K::F1, M::ALT_MASK).map(|b| b.binding), Some(Binding::OpenConfig { new_window: true }));
+        assert_eq!(get(ch("V"), ctrl_shift()), Some(Bound { binding: Binding::Copy, performable: true, consumed: true }));
+        assert_eq!(get(ch("="), CTRL).map(|b| b.binding), Some(Binding::FontSize(FontSize::Increase(2.5))));
+        assert_eq!(get(named(NamedKey::F1), M::ALT).map(|b| b.binding), Some(Binding::OpenConfig { new_window: true }));
         // The other defaults stay.
-        assert_eq!(get(K::Insert, CTRL).map(|b| b.binding), Some(Binding::Copy));
+        assert_eq!(get(named(NamedKey::Insert), CTRL).map(|b| b.binding), Some(Binding::Copy));
         let mut cleared = k.clone();
         cleared.clear();
-        assert_eq!(bound(&cleared, K::Insert, CTRL), None);
+        assert_eq!(bound(&cleared, named(NamedKey::Insert), CTRL), None);
         cleared.parse("ctrl+insert=select_all").unwrap();
-        assert_eq!(bound(&cleared, K::Insert, CTRL).map(|b| b.binding), Some(Binding::SelectAll));
+        assert_eq!(bound(&cleared, named(NamedKey::Insert), CTRL).map(|b| b.binding), Some(Binding::SelectAll));
     }
 
     #[test]
@@ -718,27 +790,38 @@ mod tests {
     }
 
     #[test]
-    fn writing_system_keys_bind_by_their_keycode() {
+    fn writing_system_keys_bind_by_their_physical_key() {
         let k = keybinds(&["ctrl+key_q=select_all"]);
-        // evdev's KEY_Q (16) is the `a` of an AZERTY layout.
-        let press = |keycode| {
-            k.lookup(&Press { keyval: K::a, keycode, state: CTRL, consumed: M::empty(), unshifted: Some('a') })
-        };
-        assert_eq!(press(24).map(|b| b.binding), Some(Binding::SelectAll));
-        assert_eq!(press(38), None);
+        // The physical Q key is the `a` of an AZERTY layout.
+        let press = |code| k.lookup(&Press { code: Some(code), unshifted: Some('a'), ..press(ch("a"), CTRL) });
+        assert_eq!(press(KeyCode::KeyQ).map(|b| b.binding), Some(Binding::SelectAll));
+        assert_eq!(press(KeyCode::KeyA), None);
     }
 
     #[test]
-    fn the_last_trigger_set_for_an_action_is_its_accelerator() {
+    fn keypad_keys_bind_apart_from_the_others() {
+        let k = keybinds(&["ctrl+numpad_8=select_all", "ctrl+numpad_up=reload_config", "ctrl+numpad_begin=start_search"]);
+        let get = |press: Press| k.lookup(&press).map(|b| b.binding);
+        assert_eq!(get(pad(ch("8"), CTRL)), Some(Binding::SelectAll));
+        assert_eq!(get(press(ch("8"), CTRL)), None);
+        assert_eq!(get(pad(named(NamedKey::ArrowUp), CTRL)), Some(Binding::ReloadConfig));
+        assert_eq!(get(press(named(NamedKey::ArrowUp), CTRL)), None);
+        let unnamed = Key::Unidentified(winit::keyboard::NativeKey::Unidentified);
+        let begin = Press { code: Some(KeyCode::Numpad5), ..pad(unnamed, CTRL) };
+        assert_eq!(get(begin), Some(Binding::StartSearch));
+    }
+
+    #[test]
+    fn the_last_trigger_set_for_an_action_is_its_label() {
         let k = Keybinds::default();
-        let accel = |binding| k.trigger(binding).map(|t| t.accelerator());
-        assert_eq!(accel(Binding::Copy).as_deref(), Some("<Shift><Control>c"));
-        assert_eq!(accel(Binding::Paste { primary: true }).as_deref(), Some("<Shift>Insert"));
-        assert_eq!(accel(Binding::FontSize(FontSize::Increase(1.0))).as_deref(), Some("<Control>plus"));
-        assert_eq!(accel(Binding::Scroll(Scroll::Prompt(-1))).as_deref(), Some("<Shift><Control>Up"));
-        assert_eq!(accel(Binding::ReloadConfig).as_deref(), Some("<Shift><Control>comma"));
+        let label = |binding| k.trigger(binding).map(|t| t.label());
+        assert_eq!(label(Binding::Copy).as_deref(), Some("Shift+Ctrl+C"));
+        assert_eq!(label(Binding::Paste { primary: true }).as_deref(), Some("Shift+Insert"));
+        assert_eq!(label(Binding::FontSize(FontSize::Increase(1.0))).as_deref(), Some("Ctrl++"));
+        assert_eq!(label(Binding::Scroll(Scroll::Prompt(-1))).as_deref(), Some("Shift+Ctrl+Up"));
+        assert_eq!(label(Binding::ReloadConfig).as_deref(), Some("Shift+Ctrl+,"));
         let k = keybinds(&["ctrl+key_a=reload_config", "ctrl+shift+,=unbind"]);
-        assert_eq!(k.trigger(Binding::ReloadConfig).map(|t| t.accelerator()).as_deref(), Some("<Control>a"));
+        assert_eq!(k.trigger(Binding::ReloadConfig).map(|t| t.label()).as_deref(), Some("Ctrl+A"));
         assert_eq!(k.trigger(Binding::FontSize(FontSize::Increase(2.0))), None);
     }
 

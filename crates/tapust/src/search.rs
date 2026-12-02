@@ -3,63 +3,9 @@
 
 use std::time::Instant;
 
-use adw::prelude::*;
-use gtk::glib;
 use term::{Selection, Terminal};
 
-use crate::theme;
-
-/// ghostty's GhosttySearchOverlay: an entry, the match count and buttons at
-/// the top right of the surface, shown while a search is open.
-pub struct Overlay {
-    pub bin: adw::Bin,
-    pub entry: gtk::SearchEntry,
-    pub count: gtk::Label,
-    /// Goes up to the next older match (ghostty's prev_button, which emits
-    /// next-match).
-    pub up: gtk::Button,
-    pub down: gtk::Button,
-    pub close: gtk::Button,
-}
-
-impl Overlay {
-    pub fn new() -> Overlay {
-        let entry = gtk::SearchEntry::builder().placeholder_text("Find\u{2026}").width_chars(20).hexpand(true).build();
-        let count = theme::styled(gtk::Label::builder().width_chars(6).xalign(1.0).build(), &["dim-label"]);
-        let button = |icon: &str, tooltip: &str| {
-            let button = gtk::Button::builder().icon_name(icon).tooltip_text(tooltip).build();
-            button.set_cursor_from_name(Some("pointer"));
-            button
-        };
-        let (up, down) = (button("go-up-symbolic", "Previous Match"), button("go-down-symbolic", "Next Match"));
-        let close = button("window-close-symbolic", "Close");
-        let buttons = theme::styled(
-            gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(1).build(),
-            &["linked"],
-        );
-        buttons.append(&up);
-        buttons.append(&down);
-        let container = theme::styled(
-            gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(6).build(),
-            &["background", "search-overlay"],
-        );
-        container.append(&entry);
-        container.append(&count);
-        container.append(&buttons);
-        container.append(&close);
-        let bin = adw::Bin::builder()
-            .visible(false)
-            .halign(gtk::Align::End)
-            .valign(gtk::Align::Start)
-            .child(&adw::Bin::builder().child(&container).build())
-            .build();
-        Overlay { bin, entry, count, up, down, close }
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.bin.is_visible()
-    }
-}
+use crate::mainloop::Source;
 
 /// The search's state: the query searched for, its matches and the current one.
 #[derive(Default)]
@@ -73,7 +19,7 @@ pub struct Found {
     pub focused: bool,
     /// When the last search ran, and the timer that runs it again after output.
     pub ran: Option<Instant>,
-    pub timer: Option<glib::SourceId>,
+    pub timer: Option<Source>,
 }
 
 impl Found {

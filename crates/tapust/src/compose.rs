@@ -6,7 +6,7 @@ use term::{
 };
 
 use crate::config::{Config, PaddingColor, TerminalColor};
-use crate::frame::{BOLD, CLUSTER, CursorStyle, Extend, FrameCell, FrameCursor, Grid, ITALIC, STRIKE, TRANSLUCENT, WIDE};
+use render::frame::{BOLD, CLUSTER, CursorStyle, Extend, FrameCell, FrameCursor, Grid, ITALIC, STRIKE, TRANSLUCENT, WIDE};
 use crate::links::Link;
 use crate::theme;
 

@@ -1,6 +1,6 @@
-//! ghostty's command palette (command_palette.zig, command-palette.blp): a
-//! dialog with a search entry over a list of commands, each row with its
-//! title over what it runs and its key binding at the end. The commands are
+//! ghostty's command palette (command_palette.zig): the commands a search
+//! entry over a list filters, each row with its title, what it runs and its
+//! key binding (the list itself is drawn by `ui`). The commands are
 //! the terminal bindings (bindings.rs) with the keys the configuration binds
 //! them to, the window's actions, the bindings of tmux's prefix table that
 //! the model implements, shown as the configured prefix and then the key,
@@ -16,18 +16,13 @@
 //! at the start of one, then inside the title, and last in the action.
 
 use std::cmp::Ordering;
-use std::rc::Rc;
 
-use adw::prelude::*;
-use gtk::{gdk, gio, glib, pango};
+use mux::{KeyCode, Mods};
 
-use crate::bindings::{self, Binding, FontSize, Keybinds, Press, Scroll};
+use crate::action::Action as A;
+use crate::bindings::{Binding, FontSize, Scroll, char_label};
 use crate::config::Config;
-use crate::input;
-use crate::theme;
 use Source::{Action, Bound, Prefix};
-use gdk::Key as K;
-use gdk::ModifierType as M;
 
 /// What an entry runs, on the pane that was active when the palette opened.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,46 +31,64 @@ pub enum Run {
     Binding(Binding),
     /// The binding of tmux's prefix table for the key.
     Prefix(mux::Key),
-    /// A GTK action of the pane's surface, its window or the application.
-    Action(&'static str),
+    /// An action of the pane's surface, its window or the application.
+    Action(A),
     /// ghostty's jump command: presents the surface with this id.
     Focus(u64),
+    /// The tab overview's choice: selects the tab of this tmux window.
+    Tab(u32),
 }
 
 pub struct Entry {
-    title: String,
-    /// ghostty shows it as the row's tooltip.
-    description: String,
+    pub title: String,
+    /// ghostty shows it as the row's tooltip; here it is shown under the title.
+    pub description: String,
     /// What the entry runs, shown under the title in monospace and matched
     /// as ghostty matches its action key: ghostty's action, tmux's command or
-    /// the GTK action; the directory of a jump command's terminal.
-    action: String,
-    /// The key binding for AdwShortcutLabel; a tmux binding is a sequence of
+    /// the action; the directory of a jump command's terminal.
+    pub action: String,
+    /// The key binding as a label; a tmux binding is a sequence of
     /// the prefix and its key.
-    accel: String,
-    run: Run,
+    pub accel: String,
+    pub run: Run,
     /// ghostty's sort_key: jump commands with the same title in the order
     /// their surfaces were made.
-    order: u64,
+    pub order: u64,
 }
 
 enum Source {
     /// A terminal binding, and ghostty's name for its action.
     Bound(Binding, &'static str),
     /// A key of tmux's prefix table.
-    Prefix(gdk::ModifierType, gdk::Key),
-    /// A GTK action and ghostty's name for it, or the GTK action's own.
-    Action(&'static str, &'static str),
+    Prefix(mux::Key),
+    /// An action and ghostty's name for it.
+    Action(A, &'static str),
 }
 
-const NONE: M = M::empty();
-const SHIFT: M = M::SHIFT_MASK;
-const CTRL: M = M::CONTROL_MASK;
-const ALT: M = M::ALT_MASK;
+const fn key(code: KeyCode, ctrl: bool, meta: bool) -> mux::Key {
+    mux::Key { code, mods: Mods { ctrl, meta, shift: false } }
+}
+
+/// A character typed with Shift if it is an uppercase one.
+const fn plain(c: char) -> Source {
+    Prefix(key(KeyCode::Char(c), false, false))
+}
+
+const fn ctrl(code: KeyCode) -> Source {
+    Prefix(key(code, true, false))
+}
+
+const fn alt(c: char) -> Source {
+    Prefix(key(KeyCode::Char(c), false, true))
+}
+
+const fn named(code: KeyCode) -> Source {
+    Prefix(key(code, false, false))
+}
 
 /// Titles and descriptions follow ghostty's commands (command.zig) where
 /// ghostty has the command, and its words for tmux's: a window is a tab,
-/// a pane a split. Keys are as GDK gives them, an uppercase letter with Shift.
+/// a pane a split. Keys are tmux's, an uppercase letter typed with Shift.
 const COMMANDS: &[(&str, &str, Source)] = &[
     (
         "Copy to Clipboard",
@@ -142,192 +155,174 @@ const COMMANDS: &[(&str, &str, Source)] = &[
         Bound(Binding::OpenConfig { new_window: true }, "open_config:new_window"),
     ),
     ("Reload Config", "Reload the config file.", Bound(Binding::ReloadConfig, "reload_config")),
-    ("Clear Screen", "Clear the screen and scrollback.", Action("win.clear", "clear_screen")),
-    ("Reset Terminal", "Reset the terminal to a clean state.", Action("win.reset", "reset")),
+    ("Clear Screen", "Clear the screen and scrollback.", Action(A::Clear, "clear_screen")),
+    ("Reset Terminal", "Reset the terminal to a clean state.", Action(A::Reset, "reset")),
     (
         "Change Terminal Title\u{2026}",
         "Prompt for a new title for the current terminal.",
-        Action("win.prompt-surface-title", "prompt_surface_title"),
+        Action(A::PromptSurfaceTitle, "prompt_surface_title"),
     ),
     (
         "Change Window Title\u{2026}",
         "Prompt for a new title for the current window.",
-        Action("win.prompt-window-title", "prompt_window_title"),
+        Action(A::PromptWindowTitle, "prompt_window_title"),
     ),
     (
         "Notify on Next Command Finish",
         "Toggle ringing the bell when the next command in the current terminal finishes.",
-        Action("surface.notify-on-next-command-finish", "surface.notify-on-next-command-finish"),
+        Action(A::NotifyOnNextCommandFinish, "notify_on_next_command_finish"),
     ),
-    ("Split Left", "Split the terminal to the left.", Action("win.split-left", "new_split:left")),
-    ("Split Up", "Split the terminal up.", Action("win.split-up", "new_split:up")),
-    ("New Window", "Open a new window.", Action("win.new-window", "new_window")),
-    ("Close Window", "Close the current window.", Action("win.close", "close_window")),
+    ("Split Left", "Split the terminal to the left.", Action(A::SplitLeft, "new_split:left")),
+    ("Split Up", "Split the terminal up.", Action(A::SplitUp, "new_split:up")),
+    ("New Window", "Open a new window.", Action(A::NewWindow, "new_window")),
+    ("Close Window", "Close the current window.", Action(A::CloseWindow, "close_window")),
     (
         "Toggle Fullscreen",
         "Toggle the fullscreen state of the current window.",
-        Action("win.toggle-fullscreen", "toggle_fullscreen"),
+        Action(A::ToggleFullscreen, "toggle_fullscreen"),
     ),
-    ("Toggle Tab Overview", "Toggle the tab overview.", Action("win.toggle-tab-overview", "toggle_tab_overview")),
-    ("About tapust", "Show the version of tapust.", Action("win.about", "win.about")),
-    ("Quit", "Quit the application.", Action("app.quit", "quit")),
-    ("Split Right", "Split the terminal to the right.", Prefix(NONE, K::bar)),
-    ("Split Down", "Split the terminal down.", Prefix(NONE, K::minus)),
-    ("Split Tab Right", "Add a terminal as tall as the tab at its right.", Prefix(NONE, K::backslash)),
-    ("Split Tab Down", "Add a terminal as wide as the tab at its bottom.", Prefix(NONE, K::underscore)),
-    ("New Tab", "Open a new tab.", Prefix(NONE, K::c)),
-    ("Close Terminal", "Close the current terminal, after asking.", Prefix(NONE, K::x)),
-    ("Close Tab", "Close the current tab, after asking.", Prefix(NONE, K::ampersand)),
-    ("Change Tab Title\u{2026}", "Prompt for a new title for the current tab.", Prefix(NONE, K::comma)),
-    ("Rename Session\u{2026}", "Prompt for a new name for the session of the current window.", Prefix(NONE, K::dollar)),
-    ("Focus Split: Left", "Focus the split to the left, if it exists.", Prefix(NONE, K::Left)),
-    ("Focus Split: Right", "Focus the split to the right, if it exists.", Prefix(NONE, K::Right)),
-    ("Focus Split: Up", "Focus the split above, if it exists.", Prefix(NONE, K::Up)),
-    ("Focus Split: Down", "Focus the split below, if it exists.", Prefix(NONE, K::Down)),
-    ("Focus Split: Next", "Focus the next split, if any.", Prefix(NONE, K::o)),
-    ("Focus Split: Last Active", "Focus the split that was active before the current one.", Prefix(NONE, K::semicolon)),
-    ("Focus Tab: Next", "Focus the next tab.", Prefix(NONE, K::n)),
-    ("Focus Tab: Previous", "Focus the previous tab.", Prefix(NONE, K::p)),
-    ("Move Tab Left", "Move the current tab to the left.", Prefix(NONE, K::less)),
-    ("Move Tab Right", "Move the current tab to the right.", Prefix(NONE, K::greater)),
-    ("Move Split to New Tab", "Move the current split into a tab of its own.", Prefix(NONE, K::exclam)),
-    ("Toggle Split Zoom", "Toggle the zoom state of the current split.", Prefix(NONE, K::z)),
-    ("Swap Split: Previous", "Swap the current split with the previous one.", Prefix(NONE, K::braceleft)),
-    ("Swap Split: Next", "Swap the current split with the next one.", Prefix(NONE, K::braceright)),
-    ("Rotate Splits", "Move every split of the tab into the place of the one before it.", Prefix(CTRL, K::o)),
-    ("Rotate Splits in Reverse", "Move every split of the tab into the place of the one after it.", Prefix(ALT, K::o)),
-    ("Resize Split: Left", "Move the divider next to the current split 5 cells to the left.", Prefix(SHIFT, K::H)),
-    ("Resize Split: Down", "Move the divider next to the current split 5 cells down.", Prefix(SHIFT, K::J)),
-    ("Resize Split: Up", "Move the divider next to the current split 5 cells up.", Prefix(SHIFT, K::K)),
-    ("Resize Split: Right", "Move the divider next to the current split 5 cells to the right.", Prefix(SHIFT, K::L)),
+    ("Toggle Tab Overview", "Toggle the tab overview.", Action(A::ToggleTabOverview, "toggle_tab_overview")),
+    ("About tapust", "Show the version of tapust.", Action(A::About, "about")),
+    ("Quit", "Quit the application.", Action(A::Quit, "quit")),
+    ("Split Right", "Split the terminal to the right.", plain('|')),
+    ("Split Down", "Split the terminal down.", plain('-')),
+    ("Split Tab Right", "Add a terminal as tall as the tab at its right.", plain('\\')),
+    ("Split Tab Down", "Add a terminal as wide as the tab at its bottom.", plain('_')),
+    ("New Tab", "Open a new tab.", plain('c')),
+    ("Close Terminal", "Close the current terminal, after asking.", plain('x')),
+    ("Close Tab", "Close the current tab, after asking.", plain('&')),
+    ("Change Tab Title\u{2026}", "Prompt for a new title for the current tab.", plain(',')),
+    ("Rename Session\u{2026}", "Prompt for a new name for the session of the current window.", plain('$')),
+    ("Focus Split: Left", "Focus the split to the left, if it exists.", named(KeyCode::Left)),
+    ("Focus Split: Right", "Focus the split to the right, if it exists.", named(KeyCode::Right)),
+    ("Focus Split: Up", "Focus the split above, if it exists.", named(KeyCode::Up)),
+    ("Focus Split: Down", "Focus the split below, if it exists.", named(KeyCode::Down)),
+    ("Focus Split: Next", "Focus the next split, if any.", plain('o')),
+    ("Focus Split: Last Active", "Focus the split that was active before the current one.", plain(';')),
+    ("Focus Tab: Next", "Focus the next tab.", plain('n')),
+    ("Focus Tab: Previous", "Focus the previous tab.", plain('p')),
+    ("Move Tab Left", "Move the current tab to the left.", plain('<')),
+    ("Move Tab Right", "Move the current tab to the right.", plain('>')),
+    ("Move Split to New Tab", "Move the current split into a tab of its own.", plain('!')),
+    ("Toggle Split Zoom", "Toggle the zoom state of the current split.", plain('z')),
+    ("Swap Split: Previous", "Swap the current split with the previous one.", plain('{')),
+    ("Swap Split: Next", "Swap the current split with the next one.", plain('}')),
+    ("Rotate Splits", "Move every split of the tab into the place of the one before it.", ctrl(KeyCode::Char('o'))),
+    ("Rotate Splits in Reverse", "Move every split of the tab into the place of the one after it.", alt('o')),
+    ("Resize Split: Left", "Move the divider next to the current split 5 cells to the left.", plain('H')),
+    ("Resize Split: Down", "Move the divider next to the current split 5 cells down.", plain('J')),
+    ("Resize Split: Up", "Move the divider next to the current split 5 cells up.", plain('K')),
+    ("Resize Split: Right", "Move the divider next to the current split 5 cells to the right.", plain('L')),
     (
         "Resize Split: Left by One Cell",
         "Move the divider next to the current split a cell to the left.",
-        Prefix(CTRL, K::Left),
+        ctrl(KeyCode::Left),
     ),
     (
         "Resize Split: Down by One Cell",
         "Move the divider next to the current split a cell down.",
-        Prefix(CTRL, K::Down),
+        ctrl(KeyCode::Down),
     ),
-    ("Resize Split: Up by One Cell", "Move the divider next to the current split a cell up.", Prefix(CTRL, K::Up)),
+    ("Resize Split: Up by One Cell", "Move the divider next to the current split a cell up.", ctrl(KeyCode::Up)),
     (
         "Resize Split: Right by One Cell",
         "Move the divider next to the current split a cell to the right.",
-        Prefix(CTRL, K::Right),
+        ctrl(KeyCode::Right),
     ),
-    ("Next Layout", "Arrange the splits in the next preset layout.", Prefix(NONE, K::space)),
-    ("Spread Splits Out Evenly", "Spread out the current split and the splits next to it evenly.", Prefix(SHIFT, K::E)),
-    ("Select Layout: Even Horizontal", "Put the splits side by side, equally wide.", Prefix(ALT, K::_1)),
-    ("Select Layout: Even Vertical", "Stack the splits, equally tall.", Prefix(ALT, K::_2)),
+    ("Next Layout", "Arrange the splits in the next preset layout.", plain(' ')),
+    ("Spread Splits Out Evenly", "Spread out the current split and the splits next to it evenly.", plain('E')),
+    ("Select Layout: Even Horizontal", "Put the splits side by side, equally wide.", alt('1')),
+    ("Select Layout: Even Vertical", "Stack the splits, equally tall.", alt('2')),
     (
         "Select Layout: Main Horizontal",
         "Put the first split large at the top and the others side by side below it.",
-        Prefix(ALT, K::_3),
+        alt('3'),
     ),
     (
         "Select Layout: Main Vertical",
         "Put the first split large at the left and stack the others at its right.",
-        Prefix(ALT, K::_4),
+        alt('4'),
     ),
-    ("Select Layout: Tiled", "Spread the splits as evenly as possible in rows and columns.", Prefix(ALT, K::_5)),
+    ("Select Layout: Tiled", "Spread the splits as evenly as possible in rows and columns.", alt('5')),
     (
         "Select Layout: Main Horizontal Mirrored",
         "Put the first split large at the bottom and the others side by side above it.",
-        Prefix(ALT, K::_6),
+        alt('6'),
     ),
     (
         "Select Layout: Main Vertical Mirrored",
         "Put the first split large at the right and stack the others at its left.",
-        Prefix(ALT, K::_7),
+        alt('7'),
     ),
     (
         "Enter Copy Mode",
         "Select and copy text of the terminal with the keyboard, as in tmux.",
-        Prefix(NONE, K::bracketleft),
+        plain('['),
     ),
-    ("Enter Copy Mode and Page Up", "Enter copy mode a page up the scrollback.", Prefix(NONE, K::Page_Up)),
-    ("Paste from Buffer", "Paste the most recent buffer that copy mode copied.", Prefix(NONE, K::bracketright)),
+    ("Enter Copy Mode and Page Up", "Enter copy mode a page up the scrollback.", named(KeyCode::PageUp)),
+    ("Paste from Buffer", "Paste the most recent buffer that copy mode copied.", plain(']')),
     // The description names the configured prefix.
-    ("Send Prefix Key", "", Prefix(CTRL, K::b)),
+    ("Send Prefix Key", "", ctrl(KeyCode::Char('b'))),
 ];
 
 /// The palette's commands, each running what its key binding runs, with
 /// the keys of `config` and the tmux `prefix`.
 pub fn commands(config: &Config, prefix: Option<mux::Key>) -> Vec<Entry> {
-    let prefix = prefix.map(gdk_key);
     COMMANDS
         .iter()
         .map(|(title, description, source)| {
             let mut description = (*description).to_owned();
             let (action, accel, run) = match *source {
                 Bound(binding, action) => {
-                    let accel = config.keybind.trigger(binding).map(|t| t.accelerator()).unwrap_or_default();
+                    let accel = config.keybind.trigger(binding).map(|t| t.label()).unwrap_or_default();
                     (action.to_owned(), accel, Run::Binding(binding))
                 }
-                Prefix(mods, key) => {
-                    let (pressed, _) = input::from_gdk(key, mods).expect("a key");
+                Prefix(pressed) => {
                     let command = mux::prefix_command(pressed).expect("a binding of the prefix table");
-                    let accel = prefix.map(|(p, k)| format!("{}+{}", accelerator(p, k), accelerator(mods, key)));
+                    let accel = prefix.map(|p| format!("{} {}", key_label(p), key_label(pressed)));
                     if command == "send-prefix" {
                         description = match prefix {
-                            Some(prefix) => format!("Send {} to the program in the terminal.", label(prefix)),
+                            Some(prefix) => format!("Send {} to the program in the terminal.", key_label(prefix)),
                             None => "Send the prefix key to the program in the terminal.".to_owned(),
                         };
                     }
                     (command, accel.unwrap_or_default(), Run::Prefix(pressed))
                 }
-                Action(name, action) => (action.to_owned(), String::new(), Run::Action(name)),
+                Action(run, action) => (action.to_owned(), String::new(), Run::Action(run)),
             };
             Entry { title: (*title).to_owned(), description, action, accel, run, order: 0 }
         })
         .collect()
 }
 
-/// A key as GTK labels a shortcut, "Ctrl+B".
-fn label((mods, keyval): (M, gdk::Key)) -> String {
+/// tmux's key as a shortcut label, "Ctrl+B", "Shift+H".
+pub fn key_label(key: mux::Key) -> String {
+    let shift = key.mods.shift || matches!(key.code, KeyCode::Char(c) if c.is_uppercase());
     let mut label = String::new();
-    for (mask, name) in [(SHIFT, "Shift+"), (CTRL, "Ctrl+"), (ALT, "Alt+")] {
-        if mods.contains(mask) {
+    for (held, name) in [(shift, "Shift+"), (key.mods.ctrl, "Ctrl+"), (key.mods.meta, "Alt+")] {
+        if held {
             label.push_str(name);
         }
     }
-    match keyval.to_unicode().filter(|c| !c.is_whitespace()) {
-        Some(c) => label.extend(c.to_uppercase()),
-        None => label.push_str(&keyval.name().unwrap_or_default()),
-    }
-    label
-}
-
-/// tmux's key as the GDK key and modifiers that type it.
-fn gdk_key(key: mux::Key) -> (M, gdk::Key) {
-    use mux::KeyCode as C;
-    let mut mods = M::empty();
-    let keyval = match key.code {
-        C::Char(c) => {
-            mods.set(SHIFT, c.is_uppercase());
-            bindings::key_of(c)
-        }
-        C::Enter => K::Return,
-        C::Escape => K::Escape,
-        C::Tab => K::Tab,
-        C::Backspace => K::BackSpace,
-        C::Up => K::Up,
-        C::Down => K::Down,
-        C::Left => K::Left,
-        C::Right => K::Right,
-        C::Home => K::Home,
-        C::End => K::End,
-        C::PageUp => K::Page_Up,
-        C::PageDown => K::Page_Down,
-        C::Insert => K::Insert,
-        C::Delete => K::Delete,
-        C::F(n) => gdk::Key::from_name(format!("F{n}")).expect("a function key"),
+    let name = match key.code {
+        KeyCode::Char(c) => char_label(c),
+        KeyCode::Enter => "Return".to_owned(),
+        KeyCode::Escape => "Escape".to_owned(),
+        KeyCode::Tab => "Tab".to_owned(),
+        KeyCode::Backspace => "Backspace".to_owned(),
+        KeyCode::Up => "Up".to_owned(),
+        KeyCode::Down => "Down".to_owned(),
+        KeyCode::Left => "Left".to_owned(),
+        KeyCode::Right => "Right".to_owned(),
+        KeyCode::Home => "Home".to_owned(),
+        KeyCode::End => "End".to_owned(),
+        KeyCode::PageUp => "PageUp".to_owned(),
+        KeyCode::PageDown => "PageDown".to_owned(),
+        KeyCode::Insert => "Insert".to_owned(),
+        KeyCode::Delete => "Delete".to_owned(),
+        KeyCode::F(n) => format!("F{n}"),
     };
-    mods.set(SHIFT, mods.contains(SHIFT) || key.mods.shift);
-    mods.set(CTRL, key.mods.ctrl);
-    mods.set(ALT, key.mods.meta);
-    (mods, keyval)
+    label + &name
 }
 
 /// ghostty's jump command for a terminal: its title, and as its directory
@@ -345,21 +340,9 @@ pub fn focus(id: u64, title: &str, pwd: Option<&str>) -> Entry {
     }
 }
 
-/// A key as a GTK accelerator, named in lowercase after its modifiers:
-/// AdwShortcutLabel shows any letter in uppercase, so Shift tells H from h.
-fn accelerator(mods: M, key: gdk::Key) -> String {
-    let mut accel = String::new();
-    for (mask, name) in [(SHIFT, "<Shift>"), (CTRL, "<Control>"), (ALT, "<Alt>")] {
-        if mods.contains(mask) {
-            accel.push_str(name);
-        }
-    }
-    accel + &key.to_lower().name().expect("a named key")
-}
-
 /// ghostty's compareCommands: by title ignoring case with a colon before a
 /// space ("Focus:" before "Focus Split"), then jump commands by surface.
-fn compare(a: &Entry, b: &Entry) -> Ordering {
+pub fn compare(a: &Entry, b: &Entry) -> Ordering {
     fn key(e: &Entry) -> impl Iterator<Item = char> + '_ {
         e.title.chars().map(|c| if c == ':' { '\t' } else { c.to_ascii_lowercase() })
     }
@@ -368,7 +351,7 @@ fn compare(a: &Entry, b: &Entry) -> Ordering {
 
 /// The entries that match `query`, best first and in their order among
 /// equals; all of them for an empty query.
-fn filter(entries: &[Entry], query: &str) -> Vec<usize> {
+pub fn filter(entries: &[Entry], query: &str) -> Vec<usize> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut ranked: Vec<(u32, usize)> =
         entries.iter().enumerate().filter_map(|(i, e)| Some((rank(e, &words)?, i))).collect();
@@ -427,137 +410,6 @@ fn word_starts(chars: &[char], words: &[Vec<char>]) -> bool {
         }
     }
     matched[chars.len()]
-}
-
-/// ghostty's row: the title over the action, the key binding at the end
-/// and the description as the tooltip.
-fn row(entry: &Entry) -> gtk::Box {
-    let label = |text: &str, classes: &[&str]| {
-        theme::styled(
-            gtk::Label::builder()
-                .label(text)
-                .ellipsize(pango::EllipsizeMode::End)
-                .halign(gtk::Align::Start)
-                .wrap(false)
-                .single_line_mode(true)
-                .build(),
-            classes,
-        )
-    };
-    let text = gtk::Box::builder().orientation(gtk::Orientation::Vertical).hexpand(true).build();
-    text.append(&label(&entry.title, &["title"]));
-    text.append(&label(&entry.action, &["subtitle", "monospace"]));
-    let row = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(10).build();
-    row.set_tooltip_text(Some(entry.description.as_str()).filter(|d| !d.is_empty()));
-    row.append(&text);
-    let keys = adw::ShortcutLabel::new(&entry.accel);
-    keys.set_valign(gtk::Align::Center);
-    row.append(&keys);
-    row
-}
-
-/// Presents the palette over `parent`, with the search entry focused. Enter
-/// or a click runs the selected entry with `run` once the palette closed
-/// and gave the focus back; Up and Down move the selection, which stays on
-/// the best match as the query changes; Escape closes, and ctrl+shift+p
-/// closes it too (ghostty's toggle).
-pub fn present(
-    parent: &impl IsA<gtk::Widget>,
-    mut entries: Vec<Entry>,
-    keybinds: Keybinds,
-    run: impl Fn(Run) + 'static,
-) {
-    entries.sort_by(compare);
-    let entries = Rc::new(entries);
-    let search = theme::styled(
-        gtk::SearchEntry::builder().hexpand(true).placeholder_text("Execute a command\u{2026}").build(),
-        &["command-palette-search"],
-    );
-    let header = adw::HeaderBar::builder().title_widget(&search).build();
-    let store = gio::ListStore::new::<glib::BoxedAnyObject>();
-    let selection = gtk::SingleSelection::new(Some(store.clone()));
-    let factory = gtk::SignalListItemFactory::new();
-    let shown = entries.clone();
-    factory.connect_bind(move |_, item| {
-        let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
-        let index = *item.item().and_downcast::<glib::BoxedAnyObject>().expect("an entry").borrow::<usize>();
-        item.set_child(Some(&row(&shown[index])));
-    });
-    let view = theme::styled(
-        gtk::ListView::builder()
-            .model(&selection)
-            .factory(&factory)
-            .show_separators(true)
-            .single_click_activate(true)
-            .build(),
-        &["rich-list", "command-palette-view"],
-    );
-    let scrolled = gtk::ScrolledWindow::builder().min_content_height(300).child(&view).build();
-    let toolbar = adw::ToolbarView::builder().top_bar_style(adw::ToolbarStyle::Flat).content(&scrolled).build();
-    toolbar.add_top_bar(&header);
-    let dialog = adw::Dialog::builder().content_width(700).child(&toolbar).focus_widget(&search).build();
-
-    let refresh = {
-        let (entries, view) = (entries.clone(), view.clone());
-        move |query: &str| {
-            let items: Vec<_> = filter(&entries, query).into_iter().map(glib::BoxedAnyObject::new).collect();
-            store.splice(0, store.n_items(), &items);
-            if !items.is_empty() {
-                view.scroll_to(0, gtk::ListScrollFlags::SELECT, None);
-            }
-        }
-    };
-    refresh("");
-    search.connect_changed(move |search| refresh(&search.text()));
-
-    let activate = Rc::new({
-        let (selection, dialog) = (selection.clone(), dialog.downgrade());
-        move |position: u32| {
-            let Some(item) = selection.item(position).and_downcast::<glib::BoxedAnyObject>() else { return };
-            let entry = entries[*item.borrow::<usize>()].run;
-            // ghostty closes first, so that a dialog the entry opens does
-            // not stack on the palette; closing focuses the terminal again.
-            if let Some(dialog) = dialog.upgrade() {
-                dialog.close();
-            }
-            run(entry);
-        }
-    });
-    let on_row = activate.clone();
-    view.connect_activate(move |_, position| on_row(position));
-    let selected = selection.clone();
-    search.connect_activate(move |_| activate(selected.selected()));
-    let weak = dialog.downgrade();
-    search.connect_stop_search(move |_| {
-        if let Some(dialog) = weak.upgrade() {
-            dialog.close();
-        }
-    });
-    let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
-    let weak = dialog.downgrade();
-    keys.connect_key_pressed(move |keys, keyval, keycode, state| {
-        let bound = keybinds.lookup(&Press::new(keys, keyval, keycode, state));
-        if bound.map(|b| b.binding) == Some(Binding::ToggleCommandPalette) {
-            if let Some(dialog) = weak.upgrade() {
-                dialog.close();
-            }
-            return glib::Propagation::Stop;
-        }
-        let step = match keyval {
-            K::Up | K::KP_Up => -1,
-            K::Down | K::KP_Down => 1,
-            _ => return glib::Propagation::Proceed,
-        };
-        // The focus stays in the entry, so typing goes on refining the query.
-        let count = i64::from(selection.n_items());
-        if count > 0 {
-            let position = (i64::from(selection.selected()) + step).rem_euclid(count);
-            view.scroll_to(position as u32, gtk::ListScrollFlags::SELECT, None);
-        }
-        glib::Propagation::Stop
-    });
-    search.add_controller(keys);
-    dialog.present(Some(parent));
 }
 
 #[cfg(test)]
@@ -655,34 +507,35 @@ mod tests {
 
     #[test]
     fn prefix_entries_run_the_key_a_press_gives() {
-        assert_eq!(input::from_gdk(K::b, CTRL).unwrap().0, mux::DEFAULT_PREFIX);
+        let press = crate::bindings::tests::press(crate::bindings::tests::ch("b"), winit::keyboard::ModifiersState::CONTROL);
+        assert_eq!(crate::input::from_press(&press).unwrap().0, mux::DEFAULT_PREFIX);
         let char_key = |c| Run::Prefix(mux::Key { code: KeyCode::Char(c), mods: Mods::default() });
         assert_eq!(entry("Split Right").run, char_key('|'));
         assert_eq!(entry("Resize Split: Left").run, char_key('H'));
         assert_eq!(entry("Copy to Clipboard").run, Run::Binding(Binding::Copy));
-        assert_eq!(entry("Quit").run, Run::Action("app.quit"));
+        assert_eq!(entry("Quit").run, Run::Action(A::Quit));
     }
 
     #[test]
-    fn bindings_show_as_accelerators_and_prefix_bindings_as_sequences() {
-        assert_eq!(entry("Copy to Clipboard").accel, "<Shift><Control>c");
-        assert_eq!(entry("Increase Font Size").accel, "<Control>plus");
-        assert_eq!(entry("Paste from Selection").accel, "<Shift>Insert");
-        assert_eq!(entry("Split Right").accel, "<Control>b+bar");
-        assert_eq!(entry("Resize Split: Left").accel, "<Control>b+<Shift>h");
-        assert_eq!(entry("Resize Split: Left by One Cell").accel, "<Control>b+<Control>Left");
-        assert_eq!(entry("Select Layout: Tiled").accel, "<Control>b+<Alt>5");
-        assert_eq!(entry("Send Prefix Key").accel, "<Control>b+<Control>b");
+    fn bindings_show_as_labels_and_prefix_bindings_as_sequences() {
+        assert_eq!(entry("Copy to Clipboard").accel, "Shift+Ctrl+C");
+        assert_eq!(entry("Increase Font Size").accel, "Ctrl++");
+        assert_eq!(entry("Paste from Selection").accel, "Shift+Insert");
+        assert_eq!(entry("Split Right").accel, "Ctrl+B |");
+        assert_eq!(entry("Resize Split: Left").accel, "Ctrl+B Shift+H");
+        assert_eq!(entry("Resize Split: Left by One Cell").accel, "Ctrl+B Ctrl+Left");
+        assert_eq!(entry("Select Layout: Tiled").accel, "Ctrl+B Alt+5");
+        assert_eq!(entry("Send Prefix Key").accel, "Ctrl+B Ctrl+B");
         assert_eq!(entry("Quit").accel, "");
-        assert_eq!(entry("Reload Config").accel, "<Shift><Control>comma");
-        assert_eq!(entry("Open Config Using OS editor").accel, "<Control>comma");
+        assert_eq!(entry("Reload Config").accel, "Shift+Ctrl+,");
+        assert_eq!(entry("Open Config Using OS editor").accel, "Ctrl+,");
         assert_eq!(entry("Open Config in New Terminal Window").accel, "");
         assert_eq!(entry("Split Right").action, "split-window -h -c \"#{pane_current_path}\"");
         assert_eq!(entry("Send Prefix Key").description, "Send Ctrl+B to the program in the terminal.");
     }
 
     #[test]
-    fn accelerators_follow_the_keybinds_and_the_prefix() {
+    fn labels_follow_the_keybinds_and_the_prefix() {
         let mut config = Config::default();
         config.keybind.parse("ctrl+alt+c=copy_to_clipboard").unwrap();
         config.keybind.parse("ctrl+shift+v=unbind").unwrap();
@@ -690,14 +543,14 @@ mod tests {
         let prefix = mux::parse_key("C-a").unwrap();
         let entries = super::commands(&config, prefix);
         let find = |title: &str| entries.iter().find(|e| e.title == title).unwrap();
-        assert_eq!(find("Copy to Clipboard").accel, "<Control><Alt>c");
+        assert_eq!(find("Copy to Clipboard").accel, "Ctrl+Alt+C");
         assert_eq!(find("Paste from Clipboard").accel, "");
-        assert_eq!(find("Split Right").accel, "<Control>a+bar");
-        assert_eq!(find("Send Prefix Key").accel, "<Control>a+<Control>b");
+        assert_eq!(find("Split Right").accel, "Ctrl+A |");
+        assert_eq!(find("Send Prefix Key").accel, "Ctrl+A Ctrl+B");
         assert_eq!(find("Send Prefix Key").description, "Send Ctrl+A to the program in the terminal.");
         let entries = super::commands(&config, mux::parse_key("M-F2").unwrap());
         let find = |title: &str| entries.iter().find(|e| e.title == title).unwrap().accel.clone();
-        assert_eq!(find("Split Right"), "<Alt>F2+bar");
+        assert_eq!(find("Split Right"), "Alt+F2 |");
         let entries = super::commands(&config, None);
         assert_eq!(entries.iter().find(|e| e.title == "Split Right").unwrap().accel, "");
     }

@@ -13,14 +13,15 @@ external-tests = []
 [dependencies]
 term = { package = "tapust-term", path = "../term" }
 mux = { package = "tapust-mux", path = "../mux", default-features = false }
-gtk = { package = "gtk4", version = "0.10", features = ["v4_20"] }
-adw = { package = "libadwaita", version = "0.8", features = ["v1_8"] }
-gdk-wayland = { package = "gdk4-wayland", version = "0.10", features = ["wayland_crate"] }
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-glow = "0.16"
-crossfont = "0.8"
-pangocairo = "0.21"
+font = { package = "tapust-font", path = "../font" }
+render = { package = "tapust-render", path = "../render" }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+smithay-clipboard = "0.7"
+wgpu = { version = "30", default-features = false }
+notify-rust = { version = "4", default-features = false, features = ["z"] }
+open = "5"
+# The png crate's inflater, for the gzipped themes.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 parking_lot = "0.12"
 onig = { version = "6", default-features = false }

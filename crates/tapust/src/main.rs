@@ -1,39 +1,35 @@
-mod attention;
+mod action;
+mod app;
 mod bindings;
+mod clipboard;
 mod compose;
 mod config;
 mod control;
 mod copy;
-mod font;
-mod frame;
-mod gl;
-mod gui;
-#[cfg(test)]
-mod headless;
+mod edit;
 mod input;
 mod layout;
 mod links;
+mod mainloop;
 mod mouse;
 mod notifications;
 mod palette;
 mod pty;
-mod renderer;
-mod scroll;
 mod search;
 mod selection;
 mod shell;
-mod stylesheet;
+mod signals;
 mod surface;
 mod theme;
 mod themes;
-mod underline;
+mod ui;
+mod window;
 
 use std::error::Error;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use adw::prelude::*;
-use gtk::gio;
+use winit::event_loop::EventLoop;
 
 const USAGE: &str = "usage: tapust [--fork] [--load-layout FILE | -e PROGRAM [ARGS...]]
        tapust --save-layout FILE";
@@ -102,39 +98,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
     };
-    pty::disable_vulkan();
-    stylesheet::take_over();
-    // Registered as GTK starts, which needs no fonts until the
-    // configuration is read.
-    let fonts = std::thread::Builder::new().name("font-register".into()).spawn(font::register_embedded_fonts)?;
-    let application = adw::Application::builder()
-        .application_id("dev.tapust.tapust")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    // tapust has no resources: without a base path, GtkApplication adds no
-    // icon path for the icon theme to scan in each of its directories.
-    application.set_resource_base_path(None);
-    // Every window's icon, set before GtkApplication starts, which otherwise
-    // waits for the icon theme to load to look for one named as the
-    // application id. gtk-rs wants GTK started for this, which GTK does not.
-    let icon = std::ffi::CString::new(theme::ICON).expect("icon name");
-    // SAFETY: a valid C string; GTK copies it.
-    unsafe { gtk::ffi::gtk_window_set_default_icon_name(icon.as_ptr()) };
-    let command = std::cell::RefCell::new(command);
-    let layout = std::cell::RefCell::new(layout);
-    let fonts = std::cell::RefCell::new(Some(fonts));
-    application.connect_activate(move |application| {
-        if let Some(fonts) = fonts.take() {
-            let registered = fonts.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            if let Err(err) = registered {
-                eprintln!("tapust: cannot register the bundled fonts: {err}");
-                application.quit();
-                return;
-            }
-        }
-        gui::App::build(application, command.borrow_mut().take(), layout.borrow_mut().take());
-    });
-    application.run_with_args::<&str>(&[]);
+    // The system's fonts and the GPU are set up while the window opens.
+    font::warm_up();
+    let event_loop = EventLoop::<mainloop::Call>::with_user_event().build()?;
+    let display = event_loop.owned_display_handle();
+    let gpu = std::thread::Builder::new().name("gpu".into()).spawn(move || render::Gpu::new(Some(Box::new(display))))?;
+    mainloop::set_proxy(event_loop.create_proxy());
+    signals::listen()?;
+    let mut driver = app::Driver::new(command, layout, gpu);
+    event_loop.run_app(&mut driver)?;
     Ok(())
 }
 

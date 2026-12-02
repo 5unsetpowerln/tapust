@@ -75,26 +75,12 @@ impl Theme {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowTheme {
-    /// Light or dark as the terminal background is.
+    /// A light and dark theme pair takes its light side.
     Auto,
-    System,
     Light,
     Dark,
-    /// As auto, with the window in the terminal's colors.
+    /// As auto.
     Ghostty,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TitlebarStyle {
-    Native,
-    /// The tab bar is the title bar.
-    Tabs,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TabsLocation {
-    Top,
-    Bottom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,9 +91,8 @@ pub enum ShowTabBar {
     Never,
 }
 
-/// ghostty's window-decoration without `server`: GTK announces client-side
-/// decorations for a libadwaita window, and tapust does not ask the
-/// compositor for its own as ghostty does with KDE's protocol.
+/// ghostty's window-decoration without `server`: the compositor's
+/// decorations where it draws them, else the ones winit draws; none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decoration {
     Auto,
@@ -145,13 +130,6 @@ pub enum PaddingColor {
     ExtendAlways,
 }
 
-/// A `gtk-custom-css` file and its text, read with the configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Stylesheet {
-    pub path: PathBuf,
-    pub css: String,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// `font-family`: one family, as tapust has no fallback families.
@@ -169,24 +147,13 @@ pub struct Config {
     /// The theme the colors above were read over, if any.
     pub theme: Option<Theme>,
     pub window_theme: WindowTheme,
-    /// ghostty's window-titlebar-background and -foreground for
-    /// window-theme = ghostty; unset, the terminal's colors.
-    pub window_titlebar_background: Option<Rgb>,
-    pub window_titlebar_foreground: Option<Rgb>,
     pub background_opacity: f64,
     pub background_opacity_cells: bool,
     pub unfocused_split_opacity: f64,
     /// Unset, the background.
     pub unfocused_split_fill: Option<Rgb>,
-    /// Unset, libadwaita's window background.
+    /// Unset, a shade between the background and the foreground.
     pub split_divider_color: Option<Rgb>,
-    pub gtk_titlebar: bool,
-    pub gtk_titlebar_hide_when_maximized: bool,
-    pub gtk_titlebar_style: TitlebarStyle,
-    pub gtk_tabs_location: TabsLocation,
-    pub gtk_tabs_inverted: bool,
-    pub gtk_wide_tabs: bool,
-    pub gtk_toolbar_style: adw::ToolbarStyle,
     pub window_show_tab_bar: ShowTabBar,
     pub window_decoration: Decoration,
     pub window_subtitle: Subtitle,
@@ -200,7 +167,6 @@ pub struct Config {
     pub window_padding_y: (u32, u32),
     pub window_padding_balance: PaddingBalance,
     pub window_padding_color: PaddingColor,
-    pub gtk_custom_css: Vec<Stylesheet>,
     /// `command`: unset, the login shell as a login shell.
     pub command: Option<Command>,
     pub working_directory: WorkingDirectory,
@@ -243,20 +209,11 @@ impl Default for Config {
             selection_background: None,
             theme: None,
             window_theme: WindowTheme::Auto,
-            window_titlebar_background: None,
-            window_titlebar_foreground: None,
             background_opacity: 1.0,
             background_opacity_cells: false,
             unfocused_split_opacity: 0.7,
             unfocused_split_fill: None,
             split_divider_color: None,
-            gtk_titlebar: true,
-            gtk_titlebar_hide_when_maximized: false,
-            gtk_titlebar_style: TitlebarStyle::Native,
-            gtk_tabs_location: TabsLocation::Top,
-            gtk_tabs_inverted: false,
-            gtk_wide_tabs: true,
-            gtk_toolbar_style: adw::ToolbarStyle::Raised,
             window_show_tab_bar: ShowTabBar::Auto,
             window_decoration: Decoration::Auto,
             window_subtitle: Subtitle::False,
@@ -267,7 +224,6 @@ impl Default for Config {
             window_padding_y: (2, 2),
             window_padding_balance: PaddingBalance::False,
             window_padding_color: PaddingColor::Background,
-            gtk_custom_css: Vec::new(),
             command: None,
             working_directory: WorkingDirectory::Inherit,
             copy_on_select: CopyOnSelect::Primary,
@@ -596,8 +552,6 @@ impl Loader<'_> {
             }
             "theme" => c.theme = optional(value, theme)?,
             "window-theme" => c.window_theme = or_default(value, default.window_theme, |v| one_of(v, WINDOW_THEMES))?,
-            "window-titlebar-background" => c.window_titlebar_background = optional(value, color)?,
-            "window-titlebar-foreground" => c.window_titlebar_foreground = optional(value, color)?,
             "background-opacity" => {
                 c.background_opacity = or_default(value, default.background_opacity, |v| fraction(v, 0.0))?
             }
@@ -609,21 +563,6 @@ impl Loader<'_> {
             }
             "unfocused-split-fill" => c.unfocused_split_fill = optional(value, color)?,
             "split-divider-color" => c.split_divider_color = optional(value, color)?,
-            "gtk-titlebar" => c.gtk_titlebar = flag(value, default.gtk_titlebar)?,
-            "gtk-titlebar-hide-when-maximized" => {
-                c.gtk_titlebar_hide_when_maximized = flag(value, default.gtk_titlebar_hide_when_maximized)?
-            }
-            "gtk-titlebar-style" => {
-                c.gtk_titlebar_style = or_default(value, default.gtk_titlebar_style, |v| one_of(v, TITLEBAR_STYLES))?
-            }
-            "gtk-tabs-location" => {
-                c.gtk_tabs_location = or_default(value, default.gtk_tabs_location, |v| one_of(v, TABS_LOCATIONS))?
-            }
-            "gtk-tabs-inverted" => c.gtk_tabs_inverted = flag(value, default.gtk_tabs_inverted)?,
-            "gtk-wide-tabs" => c.gtk_wide_tabs = flag(value, default.gtk_wide_tabs)?,
-            "gtk-toolbar-style" => {
-                c.gtk_toolbar_style = or_default(value, default.gtk_toolbar_style, |v| one_of(v, TOOLBAR_STYLES))?
-            }
             "window-show-tab-bar" => {
                 c.window_show_tab_bar = or_default(value, default.window_show_tab_bar, |v| one_of(v, SHOW_TAB_BAR))?
             }
@@ -655,16 +594,6 @@ impl Loader<'_> {
                 let parse = |v: &str| one_of(v, PADDING_COLORS);
                 c.window_padding_color = or_default(value, default.window_padding_color, parse)?
             }
-            "gtk-custom-css" => match required(value)? {
-                "" => c.gtk_custom_css.clear(),
-                file => {
-                    if let Some((path, optional)) = file_path(file, dir)?
-                        && let Some(css) = stylesheet(&path, optional)?
-                    {
-                        c.gtk_custom_css.push(Stylesheet { path, css });
-                    }
-                }
-            },
             "config-file" => match required(value)? {
                 "" => self.includes.truncate(self.next_include),
                 file => {
@@ -693,29 +622,6 @@ fn file_path(value: &str, dir: &Path) -> Result<Option<(PathBuf, bool)>, Error> 
     let path = real_path(&dir.join(expand_home(file)?))
         .map_err(|err| Error::Message(format!("error resolving file path {file}: {err}")))?;
     Ok(Some((path, optional)))
-}
-
-/// ghostty's limit for one gtk-custom-css file.
-const CSS_LIMIT: u64 = 5 * 1024 * 1024;
-
-/// The text of a gtk-custom-css file; none for a missing optional one.
-fn stylesheet(path: &Path, optional: bool) -> Result<Option<String>, Error> {
-    let fail = |err: std::io::Error| {
-        Error::Message(format!("error opening gtk-custom-css file {}: {err}", path.display()))
-    };
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if optional && err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(fail(err)),
-    };
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, CSS_LIMIT + 1), &mut bytes).map_err(fail)?;
-    if bytes.len() as u64 > CSS_LIMIT {
-        return Err(Error::Message(format!("gtk-custom-css file {} is larger than 5 MiB", path.display())));
-    }
-    let css = String::from_utf8(bytes)
-        .map_err(|_| Error::Message(format!("gtk-custom-css file {} is not valid UTF-8", path.display())))?;
-    Ok(Some(css))
 }
 
 /// ghostty's Theme.parseCLI: one name or path, or `light:NAME,dark:NAME`
@@ -858,17 +764,9 @@ const COPY_ACTIONS: &[(&str, CopyAction)] = &[
 ];
 const WINDOW_THEMES: &[(&str, WindowTheme)] = &[
     ("auto", WindowTheme::Auto),
-    ("system", WindowTheme::System),
     ("light", WindowTheme::Light),
     ("dark", WindowTheme::Dark),
     ("ghostty", WindowTheme::Ghostty),
-];
-const TITLEBAR_STYLES: &[(&str, TitlebarStyle)] = &[("native", TitlebarStyle::Native), ("tabs", TitlebarStyle::Tabs)];
-const TABS_LOCATIONS: &[(&str, TabsLocation)] = &[("top", TabsLocation::Top), ("bottom", TabsLocation::Bottom)];
-const TOOLBAR_STYLES: &[(&str, adw::ToolbarStyle)] = &[
-    ("flat", adw::ToolbarStyle::Flat),
-    ("raised", adw::ToolbarStyle::Raised),
-    ("raised-border", adw::ToolbarStyle::RaisedBorder),
 ];
 const SHOW_TAB_BAR: &[(&str, ShowTabBar)] =
     &[("always", ShowTabBar::Always), ("auto", ShowTabBar::Auto), ("never", ShowTabBar::Never)];
@@ -901,9 +799,6 @@ fn valid_values(key: &str) -> String {
         "tmux-mode-keys" => names(MODE_KEYS),
         "tmux-copy-action" => names(COPY_ACTIONS),
         "window-theme" => names(WINDOW_THEMES),
-        "gtk-titlebar-style" => names(TITLEBAR_STYLES),
-        "gtk-tabs-location" => names(TABS_LOCATIONS),
-        "gtk-toolbar-style" => names(TOOLBAR_STYLES),
         "window-show-tab-bar" => names(SHOW_TAB_BAR),
         "window-decoration" => names(DECORATIONS),
         "window-subtitle" => names(SUBTITLES),
@@ -1162,8 +1057,9 @@ fn x11_color(name: &str) -> Option<Rgb> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bindings::{Binding, FontSize, Press};
-    use gtk::gdk;
+    use crate::bindings::tests::{ch, press};
+    use crate::bindings::{Binding, FontSize};
+    use winit::keyboard::ModifiersState as M;
 
     fn fonts(name: &str) -> bool {
         matches!(name, "JetBrains Mono" | "Fira Code" | "monospace")
@@ -1475,18 +1371,15 @@ mod tests {
 
     #[test]
     fn keybinds_repeat_clear_and_reset() {
-        let press = |c: &Config, keyval, state| {
-            let press = Press { keyval, keycode: 0, state, consumed: gdk::ModifierType::empty(), unshifted: None };
-            c.keybind.lookup(&press).map(|b| b.binding)
-        };
-        let ctrl_shift = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
+        let press = |c: &Config, key: &str, mods| c.keybind.lookup(&press(ch(key), mods)).map(|b| b.binding);
+        let ctrl_shift = M::CONTROL | M::SHIFT;
         let c = ok("keybind = ctrl+shift+k=increase_font_size:2\nkeybind = ctrl+shift+c=unbind");
-        assert_eq!(press(&c, gdk::Key::K, ctrl_shift), Some(Binding::FontSize(FontSize::Increase(2.0))));
-        assert_eq!(press(&c, gdk::Key::C, ctrl_shift), None);
-        assert_eq!(press(&c, gdk::Key::V, ctrl_shift), Some(Binding::Paste { primary: false }));
+        assert_eq!(press(&c, "K", ctrl_shift), Some(Binding::FontSize(FontSize::Increase(2.0))));
+        assert_eq!(press(&c, "C", ctrl_shift), None);
+        assert_eq!(press(&c, "V", ctrl_shift), Some(Binding::Paste { primary: false }));
         let c = ok("keybind = clear\nkeybind = ctrl+shift+k=select_all");
-        assert_eq!(press(&c, gdk::Key::V, ctrl_shift), None);
-        assert_eq!(press(&c, gdk::Key::K, ctrl_shift), Some(Binding::SelectAll));
+        assert_eq!(press(&c, "V", ctrl_shift), None);
+        assert_eq!(press(&c, "K", ctrl_shift), Some(Binding::SelectAll));
         assert_eq!(ok("keybind = clear\nkeybind =").keybind, Keybinds::default());
     }
 
@@ -1553,24 +1446,24 @@ mod tests {
     }
 
     #[test]
-    fn title_bar_and_tab_options() {
-        let c = ok("gtk-titlebar = false\ngtk-titlebar-hide-when-maximized\ngtk-titlebar-style = tabs\n\
-                    gtk-tabs-location = bottom\ngtk-tabs-inverted = true\ngtk-wide-tabs = false\n\
-                    gtk-toolbar-style = raised-border\nwindow-show-tab-bar = always");
-        assert!(!c.gtk_titlebar && c.gtk_titlebar_hide_when_maximized && c.gtk_tabs_inverted && !c.gtk_wide_tabs);
-        assert_eq!((c.gtk_titlebar_style, c.gtk_tabs_location), (TitlebarStyle::Tabs, TabsLocation::Bottom));
-        assert_eq!((c.gtk_toolbar_style, c.window_show_tab_bar), (adw::ToolbarStyle::RaisedBorder, ShowTabBar::Always));
-        assert!(ok("gtk-titlebar = false\ngtk-titlebar").gtk_titlebar);
-        assert!(ok("gtk-wide-tabs = false\ngtk-wide-tabs =").gtk_wide_tabs);
-        assert_eq!(ok("gtk-toolbar-style = flat").gtk_toolbar_style, adw::ToolbarStyle::Flat);
+    fn tab_bar_option() {
+        assert_eq!(ok("window-show-tab-bar = always").window_show_tab_bar, ShowTabBar::Always);
         assert_eq!(ok("window-show-tab-bar = never").window_show_tab_bar, ShowTabBar::Never);
         assert_eq!(
-            errors("gtk-titlebar-style = hidden\ngtk-tabs-location = left\ngtk-titlebar = no\nwindow-show-tab-bar"),
+            errors("window-show-tab-bar"),
+            ["/c/config:1:window-show-tab-bar: value required, valid values are: always, auto, never"]
+        );
+    }
+
+    /// GTK's options and the settings of its title bar are gone with it.
+    #[test]
+    fn gtk_options_are_unknown() {
+        assert_eq!(
+            errors("gtk-titlebar = false\ngtk-custom-css = a.css\nwindow-titlebar-background = #000"),
             [
-                "/c/config:1:gtk-titlebar-style: invalid value \"hidden\", valid values are: native, tabs",
-                "/c/config:2:gtk-tabs-location: invalid value \"left\", valid values are: top, bottom",
-                "/c/config:3:gtk-titlebar: invalid value \"no\"",
-                "/c/config:4:window-show-tab-bar: value required, valid values are: always, auto, never",
+                "/c/config:1:gtk-titlebar: unknown field",
+                "/c/config:2:gtk-custom-css: unknown field",
+                "/c/config:3:window-titlebar-background: unknown field",
             ]
         );
     }
@@ -1578,14 +1471,12 @@ mod tests {
     #[test]
     fn window_colors_and_opacity() {
         let c = ok("window-theme = ghostty\nbackground-opacity = 0.8\nbackground-opacity-cells\n\
-                    unfocused-split-opacity = 0.4\nunfocused-split-fill = #102030\nsplit-divider-color = red\n\
-                    window-titlebar-background = #000\nwindow-titlebar-foreground = white");
+                    unfocused-split-opacity = 0.4\nunfocused-split-fill = #102030\nsplit-divider-color = red");
         assert_eq!((c.window_theme, c.background_opacity), (WindowTheme::Ghostty, 0.8));
         assert!(c.background_opacity_cells);
         assert_eq!((c.unfocused_split_opacity, c.unfocused_split_fill), (0.4, Some(rgb(0x102030))));
         assert_eq!(c.split_divider_color, Some(rgb(0xff0000)));
-        assert_eq!((c.window_titlebar_background, c.window_titlebar_foreground), (Some(rgb(0)), Some(rgb(0xffffff))));
-        let themes = [("auto", WindowTheme::Auto), ("system", WindowTheme::System), ("light", WindowTheme::Light)];
+        let themes = [("auto", WindowTheme::Auto), ("light", WindowTheme::Light), ("dark", WindowTheme::Dark)];
         for (text, theme) in themes {
             assert_eq!(ok(&format!("window-theme = {text}")).window_theme, theme);
         }
@@ -1598,7 +1489,7 @@ mod tests {
                 "/c/config:1:background-opacity: invalid value \"1.5\", it must be from 0 to 1",
                 "/c/config:2:unfocused-split-opacity: invalid value \"0.1\", it must be from 0.15 to 1",
                 "/c/config:3:background-opacity: invalid value \"NaN\", it must be from 0 to 1",
-                "/c/config:4:window-theme: invalid value \"X\", valid values are: auto, system, light, dark, ghostty",
+                "/c/config:4:window-theme: invalid value \"X\", valid values are: auto, light, dark, ghostty",
             ]
         );
     }
@@ -1755,37 +1646,5 @@ mod tests {
             ]
         );
         assert_eq!(c.foreground, rgb(0x010101));
-    }
-
-    #[test]
-    fn custom_css_files_read_with_the_configuration() {
-        let dir = test_dir("test-custom-css");
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        write(&dir, "style.css", "window { opacity: 0.5; }");
-        write(&dir, "sub/more.css", "label { color: red; }");
-        write(&dir, "sub/config", "gtk-custom-css = more.css\n");
-        write(
-            &dir,
-            "config",
-            "gtk-custom-css = ./style.css\ngtk-custom-css = ?absent.css\ngtk-custom-css = gone.css\n\
-             gtk-custom-css = ?\nconfig-file = sub/config\n",
-        );
-        let (c, d) = load_dir(&dir, false);
-        let sheets: Vec<(PathBuf, &str)> = c.gtk_custom_css.iter().map(|s| (s.path.clone(), s.css.as_str())).collect();
-        assert_eq!(
-            sheets,
-            [(dir.join("style.css"), "window { opacity: 0.5; }"), (dir.join("sub/more.css"), "label { color: red; }")]
-        );
-        assert_eq!(
-            d,
-            [format!(
-                "{}/config:3:gtk-custom-css: error opening gtk-custom-css file {}/gone.css: {}",
-                dir.display(),
-                dir.display(),
-                "No such file or directory (os error 2)"
-            )]
-        );
-        write(&dir, "config", "gtk-custom-css = style.css\ngtk-custom-css =\n");
-        assert_eq!(load_dir(&dir, false).0.gtk_custom_css, []);
     }
 }

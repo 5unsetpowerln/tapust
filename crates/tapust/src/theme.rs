@@ -28,10 +28,6 @@ pub fn palette() -> [Rgb; 256] {
 pub const FONT_FAMILY: &str = "JetBrains Mono";
 pub const FONT_POINTS: f32 = 12.0;
 
-/// ghostty's drag icon: the surface scaled by 0.2.
-pub const DRAG_PREVIEW_SCALE: f64 = 0.2;
-/// ghostty's GTK stylesheet and its runtime rules.
-pub const GHOSTTY_CSS: &str = include_str!("ghostty.css");
 /// `cursor-style-blink` interval.
 pub const BLINK: std::time::Duration = std::time::Duration::from_millis(600);
 /// ghostty resets the blink on output at most this often.
@@ -41,13 +37,9 @@ pub const BLINK_RESET: std::time::Duration = std::time::Duration::from_millis(50
 pub const RESIZE_OVERLAY: std::time::Duration = std::time::Duration::from_millis(750);
 pub const RESIZE_OVERLAY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The window and About icon: the icon theme's generic terminal, since
+/// The notifications' icon: the icon theme's generic terminal, since
 /// tapust installs no icon of its own (ghostty uses its bundle id).
 pub const ICON: &str = "utilities-terminal";
-
-/// ghostty refocuses the active surface this long after the tab overview
-/// closes.
-pub const OVERVIEW_FOCUS: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// ghostty removes a progress bar the program has not updated for this long.
 pub const PROGRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -84,13 +76,3 @@ pub const SEARCH_REFRESH: std::time::Duration = std::time::Duration::from_millis
 /// how long the movement is remembered.
 pub const SWIPE_TAB: f64 = 120.0;
 pub const SWIPE_RESET: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Blueprint's `styles [...]`: adds style classes to those the widget sets
-/// itself. Setting `css-classes` would drop them, such as the `horizontal`
-/// of an oriented widget, which some of libadwaita's sizes depend on.
-pub fn styled<W: gtk::prelude::IsA<gtk::Widget>>(widget: W, classes: &[&str]) -> W {
-    for class in classes {
-        gtk::prelude::WidgetExt::add_css_class(&widget, class);
-    }
-    widget
-}

@@ -6,17 +6,15 @@
 //! as in the layout file; the reply is `ok` or `error REASON`.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use gtk::glib;
-
-use crate::layout;
+use crate::{layout, mainloop};
 
 /// The variable that gives the panes the socket.
 pub const ENV: &str = "TAPUST_SOCKET";
@@ -28,8 +26,16 @@ pub fn path() -> Option<&'static Path> {
     PATH.get().map(PathBuf::as_path)
 }
 
-/// Listens at $XDG_RUNTIME_DIR/tapust/PID.sock on the main loop; `save`
-/// writes the layout to a path.
+type Save = Box<dyn Fn(&Path) -> Result<(), String>>;
+
+thread_local! {
+    /// What writes the layout, on the main thread.
+    static SAVE: RefCell<Option<Save>> = const { RefCell::new(None) };
+}
+
+/// Listens at $XDG_RUNTIME_DIR/tapust/PID.sock on a thread of its own,
+/// which has each request saved on the main thread; `save` writes the
+/// layout to a path.
 pub fn listen(save: impl Fn(&Path) -> Result<(), String> + 'static) -> Result<(), String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
     let dir = Path::new(&runtime).join("tapust");
@@ -39,15 +45,29 @@ pub fn listen(save: impl Fn(&Path) -> Result<(), String> + 'static) -> Result<()
     // One left by an earlier process with this id.
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(fail)?;
-    listener.set_nonblocking(true).map_err(fail)?;
-    glib::unix_fd_add_local(listener.as_raw_fd(), glib::IOCondition::IN, move |_, _| {
-        while let Ok((stream, _)) = listener.accept() {
-            serve(&stream, &save);
+    SAVE.with_borrow_mut(|s| *s = Some(Box::new(save)));
+    let accept = move || {
+        for stream in listener.incoming().flatten() {
+            serve(&stream, &on_main_thread);
         }
-        glib::ControlFlow::Continue
-    });
+    };
+    std::thread::Builder::new().name("control".into()).spawn(accept).map_err(fail)?;
     let _ = PATH.set(path);
     Ok(())
+}
+
+/// Saves to `path` on the main thread, which has the windows.
+fn on_main_thread(path: &Path) -> Result<(), String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let path = path.to_owned();
+    mainloop::call(move || {
+        let saved = SAVE.with_borrow(|save| match save {
+            Some(save) => save(&path),
+            None => Err("tapust is ending".to_owned()),
+        });
+        let _ = sender.send(saved);
+    });
+    receiver.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| Err("tapust did not answer".to_owned()))
 }
 
 /// Removes the socket as tapust ends.
@@ -58,10 +78,9 @@ pub fn remove() {
 }
 
 /// Answers one request; a client that does not send it within a second is
-/// dropped, so that the main loop goes on.
+/// dropped, so that the next one is served.
 fn serve(stream: &UnixStream, save: &impl Fn(&Path) -> Result<(), String>) {
     let timeout = Some(Duration::from_secs(1));
-    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(timeout);
     let _ = stream.set_write_timeout(timeout);
     let mut line = Vec::new();

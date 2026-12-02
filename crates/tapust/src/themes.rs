@@ -4,9 +4,6 @@
 
 use std::io::Read;
 
-use gtk::prelude::*;
-use gtk::{gio, glib};
-
 static ARCHIVE: &[u8] = include_bytes!("../themes/ghostty-themes.tgz");
 
 /// The archive's directory of themes.
@@ -26,11 +23,8 @@ pub fn names() -> Vec<String> {
 }
 
 fn gunzip(data: &'static [u8]) -> Vec<u8> {
-    let input = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(data));
-    let decompressor = gio::ZlibDecompressor::new(gio::ZlibCompressorFormat::Gzip);
-    let stream = gio::ConverterInputStream::new(&input, &decompressor);
     let mut tar = Vec::new();
-    stream.into_read().read_to_end(&mut tar).expect("the bundled themes decompress");
+    flate2::read::GzDecoder::new(data).read_to_end(&mut tar).expect("the bundled themes decompress");
     tar
 }
 

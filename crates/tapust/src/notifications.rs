@@ -2,28 +2,104 @@
 //! notifications of one surface.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::hash::Hasher;
 use std::rc::Rc;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use gtk::prelude::*;
-use gtk::{gio, glib};
-
+use crate::mainloop::{self, Source};
 use crate::theme;
 
-/// Notifications kept per surface, since GIO does not report dismissals.
+/// Notifications kept per surface: the server's dismissals are not tracked.
 const LIMIT: usize = 64;
 /// Notifications sent while the surface is focused expire after this.
 const FOCUSED_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct Entry {
     hash: u64,
-    timeout: Option<glib::SourceId>,
+    timeout: Option<Source>,
 }
 
 pub struct DesktopNotifications {
     surface_id: u64,
     entries: RefCell<Vec<Entry>>,
+}
+
+/// What the notifier thread does: D-Bus calls wait for the notification
+/// server, which the main thread must not.
+enum Request {
+    Show { key: String, title: String, body: String, surface_id: u64 },
+    Close { key: String },
+}
+
+/// Presents the surface with an id (ghostty's app.present-surface).
+type Present = Box<dyn Fn(u64)>;
+
+thread_local! {
+    /// What a click on a notification does, on the main thread.
+    static PRESENT: RefCell<Option<Present>> = const { RefCell::new(None) };
+}
+
+/// Sets what a click on a notification does with its surface's id.
+pub fn on_present(present: impl Fn(u64) + 'static) {
+    PRESENT.with_borrow_mut(|p| *p = Some(Box::new(present)));
+}
+
+fn notifier() -> &'static Mutex<Sender<Request>> {
+    static NOTIFIER: OnceLock<Mutex<Sender<Request>>> = OnceLock::new();
+    NOTIFIER.get_or_init(|| {
+        let (sender, receiver) = channel::<Request>();
+        let run = move || {
+            let mut shown: HashMap<String, notify_rust::NotificationHandle> = HashMap::new();
+            for request in receiver {
+                match request {
+                    Request::Show { key, title, body, surface_id } => {
+                        let mut notification = notify_rust::Notification::new();
+                        notification.appname("tapust").summary(&title).body(&body).icon(theme::ICON).action("default", "Show");
+                        // The same content replaces its notification.
+                        if let Some(old) = shown.get(&key) {
+                            notification.id(old.id());
+                        }
+                        match notification.show() {
+                            Ok(handle) => {
+                                wait_for_click(handle.id(), surface_id);
+                                shown.insert(key, handle);
+                            }
+                            Err(err) => eprintln!("tapust: cannot show a notification: {err}"),
+                        }
+                    }
+                    Request::Close { key } => {
+                        if let Some(handle) = shown.remove(&key) {
+                            handle.close();
+                        }
+                    }
+                }
+            }
+        };
+        if let Err(err) = std::thread::Builder::new().name("notifier".into()).spawn(run) {
+            eprintln!("tapust: cannot start the notifier: {err}");
+        }
+        Mutex::new(sender)
+    })
+}
+
+/// A click on the notification `id` presents its surface; the thread ends
+/// with the notification.
+fn wait_for_click(id: u32, surface_id: u64) {
+    let wait = move || {
+        let _ = notify_rust::handle_action(id, |response| {
+            if matches!(response, notify_rust::ActionResponse::Custom("default")) {
+                mainloop::call(move || PRESENT.with_borrow(|p| p.as_ref().map(|p| p(surface_id))).unwrap_or(()));
+            }
+        });
+    };
+    let _ = std::thread::Builder::new().name("notification".into()).spawn(wait);
+}
+
+fn request(request: Request) {
+    let _ = notifier().lock().unwrap_or_else(|e| e.into_inner()).send(request);
 }
 
 /// ghostty's notificationHash: title and body as one byte string (ghostty
@@ -47,16 +123,12 @@ impl DesktopNotifications {
 
     /// Sends a notification, replacing one with the same title and body.
     pub fn send(self: &Rc<Self>, focused: bool, title: &str, body: &str) {
-        let Some(app) = gio::Application::default() else { return };
-        let notification = gio::Notification::new(if title.is_empty() { "tapust" } else { title });
-        notification.set_body(Some(body));
-        notification.set_icon(&gio::ThemedIcon::new(theme::ICON));
-        notification.set_default_action_and_target_value("app.present-surface", Some(&self.surface_id.to_variant()));
         let hash = hash(title, body);
         if let Some(evicted) = self.track(hash) {
             self.clear_removed(evicted);
         }
-        app.send_notification(Some(&id(self.surface_id, hash)), &notification);
+        let title = if title.is_empty() { "tapust" } else { title }.to_owned();
+        request(Request::Show { key: id(self.surface_id, hash), title, body: body.to_owned(), surface_id: self.surface_id });
         if focused {
             self.schedule_timeout(hash);
         }
@@ -101,14 +173,12 @@ impl DesktopNotifications {
     }
 
     fn withdraw(&self, hash: u64) {
-        if let Some(app) = gio::Application::default() {
-            app.withdraw_notification(&id(self.surface_id, hash));
-        }
+        request(Request::Close { key: id(self.surface_id, hash) });
     }
 
     fn schedule_timeout(self: &Rc<Self>, hash: u64) {
         let weak = Rc::downgrade(self);
-        let source = glib::timeout_add_local_once(FOCUSED_TIMEOUT, move || {
+        let source = mainloop::timeout_once(FOCUSED_TIMEOUT, move || {
             let Some(n) = weak.upgrade() else { return };
             // This source is the entry's timeout and ends by itself.
             if let Some(removed) = n.remove(hash) {
