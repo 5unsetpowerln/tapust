@@ -104,8 +104,6 @@ struct Divider {
     length: u32,
     min: u32,
     max: u32,
-    /// The ratio the divider shows, which the limits may have clamped.
-    shown: f64,
 }
 
 /// The window laid out: the tab bar, and the panes and dividers of the
@@ -416,8 +414,7 @@ fn place(
     path.push((index, s.horizontal));
     place(&s.first, first, ratios, counter, path, pane_min, out);
     *counter += 1;
-    let shown = if space == 0 { ratio } else { f64::from(pos) / f64::from(space) };
-    out.dividers.push(Divider { index, horizontal: s.horizontal, rect: line, start, length, min: min_a.min(max), max, shown });
+    out.dividers.push(Divider { index, horizontal: s.horizontal, rect: line, start, length, min: min_a.min(max), max });
     place(&s.second, second, ratios, counter, path, pane_min, out);
     path.pop();
 }
@@ -1242,17 +1239,25 @@ impl Window {
     /// then move by the amount as a share of the tab's size.
     fn resize_split(self: &Rc<Self>, pane: PaneId, horizontal: bool, cells: i32) {
         let Some(surface) = self.state.borrow().panes.get(&pane).map(|p| p.surface.clone()) else { return };
-        let (area, clamped) = {
+        let (area, divider) = {
             let g = self.geometry.borrow();
             let split = g.ancestors.get(&pane).and_then(|path| path.iter().rev().find(|(_, h)| *h == horizontal).copied());
-            let clamped = split.and_then(|(index, _)| g.dividers.iter().find(|d| d.index == index)).map(|d| (d.index, d.shown));
-            (g.area, clamped)
+            let divider = split.and_then(|(index, _)| g.dividers.iter().find(|d| d.index == index)).copied();
+            (g.area, divider)
         };
-        if let Some((index, shown)) = clamped {
-            let id = self.current_window_id();
-            let ratio = self.tree_ratio(id, index);
-            if ratio.is_some_and(|r| (r - shown).abs() > 0.001) {
-                self.set_ratio(id, index, shown);
+        // The GTK version's ClampedToTree (ghostty's syncSplitRatio): a ratio
+        // past a side's smallest size goes back to the nearest place the
+        // divider can be, so that the resize starts from there. Not to where
+        // the divider is drawn, which lags the tree until the next layout and
+        // during a transition: a key's repeats would each start over from it.
+        if let Some(d) = divider
+            && let Some(ratio) = self.tree_ratio(self.current_window_id(), d.index)
+        {
+            let space = f64::from(d.length.saturating_sub(1).max(1));
+            let desired = (ratio * space).round();
+            let clamped = desired.clamp(f64::from(d.min), f64::from(d.min.max(d.max)));
+            if clamped != desired {
+                self.set_ratio(self.current_window_id(), d.index, clamped / space);
             }
         }
         let (width, height) = (area.2, area.3);
@@ -3179,7 +3184,6 @@ mod tests {
         let mut g = Geometry::default();
         place(&tree, (0, 0, 101, 50), &[0.95], &mut 0, &mut Vec::new(), &|_| (10, 10), &mut g);
         assert_eq!(g.panes[1].1, (91, 0, 10, 50));
-        assert!((g.dividers[0].shown - 0.9).abs() < 1e-9);
         assert_eq!(g.ancestors[&2], [(0, true)]);
     }
 
