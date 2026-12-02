@@ -276,8 +276,9 @@ pub struct Window {
     /// The window has the keyboard focus.
     active: Cell<bool>,
     reconcile_pending: Cell<bool>,
-    /// The window's minimum size was set from the first surface.
-    min_size_set: Cell<bool>,
+    /// The window's minimum size, in logical pixels, from the first
+    /// surface's cell.
+    min_size: Cell<Option<(u32, u32)>>,
     /// The size to open the OS window with, in device pixels.
     initial_size: Cell<Option<(u32, u32)>>,
     /// The session ended while the tab overview was open: the window
@@ -458,7 +459,7 @@ impl Window {
             tab_ranges: RefCell::new(Vec::new()),
             active: Cell::new(false),
             reconcile_pending: Cell::new(false),
-            min_size_set: Cell::new(false),
+            min_size: Cell::new(None),
             initial_size: Cell::new(None),
             session_ended: Cell::new(false),
             closing: Cell::new(false),
@@ -506,8 +507,17 @@ impl Window {
         let ui = Renderer::new(&gpu, format, fonts.clone());
         let modal = Renderer::new(&gpu, format, fonts);
         *self.os.borrow_mut() = Some(Os { window, surface, ui, modal, cursor: Cell::new(CursorIcon::Default) });
+        self.apply_min_size();
         self.relayout();
         Ok(())
+    }
+
+    /// Gives the OS window its minimum size, once the first surface's cell
+    /// is known; the cell may come before the window opens.
+    fn apply_min_size(&self) {
+        if let (Some((width, height)), Some(window)) = (self.min_size.get(), self.window()) {
+            window.set_min_inner_size(Some(LogicalSize::new(width, height)));
+        }
     }
 
     /// The configuration changed: the interface's fonts and the decorations
@@ -684,12 +694,12 @@ impl Window {
             Event::CellSize { cell: (cw, ch), scale, padding } => {
                 // ghostty's size_limit at the first surface's init: ten
                 // columns and four rows of device pixels, used as logical.
-                if !self.min_size_set.get()
-                    && let Some(window) = self.window()
-                {
-                    self.min_size_set.set(true);
-                    window.set_min_inner_size(Some(LogicalSize::new(cw * 10, ch * 4)));
-                    self.initial_size((cw, ch), scale, padding);
+                if self.min_size.get().is_none() {
+                    self.min_size.set(Some((cw * 10, ch * 4)));
+                    self.apply_min_size();
+                    if self.window().is_some() {
+                        self.initial_size((cw, ch), scale, padding);
+                    }
                 }
                 true
             }
