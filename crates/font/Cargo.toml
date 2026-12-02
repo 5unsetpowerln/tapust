@@ -1,0 +1,15 @@
+[package]
+name = "tapust-font"
+description = "Font discovery, shaping and rasterization for tapust, in pure Rust"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "font"
+
+[dependencies]
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap"] }
+skrifa = "0.50"
+harfrust = "0.16"
+zeno = "0.3"
+png = "0.18"
