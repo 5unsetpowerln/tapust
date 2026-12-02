@@ -20,7 +20,7 @@ use render::{Renderer, WindowSurface};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, UserAttentionType, WindowAttributes, WindowId};
 
 use crate::action::Action;
@@ -236,6 +236,33 @@ struct Shown {
     bright: HashMap<PaneId, usize>,
 }
 
+/// The key held down, a press of which again is a repeat: winit marks the
+/// repeats it makes, but a compositor or an input method that repeats keys
+/// itself sends presses again without a release. The GTK version took any
+/// such press as a repeat (GTK marks none), so that a `-r` binding goes on
+/// past the repeat time for as long as its key is held.
+#[derive(Default)]
+struct HeldKey(Cell<Option<PhysicalKey>>);
+
+impl HeldKey {
+    /// A press of `key`, `marked` a repeat by winit: whether it repeats.
+    fn pressed(&self, key: PhysicalKey, marked: bool) -> bool {
+        let held = self.0.replace(Some(key)) == Some(key);
+        held || marked
+    }
+
+    fn released(&self, key: PhysicalKey) {
+        if self.0.get() == Some(key) {
+            self.0.set(None);
+        }
+    }
+
+    /// The window lost the keyboard: a key released then ends its repeats too.
+    fn clear(&self) {
+        self.0.set(None);
+    }
+}
+
 /// A tab dropped outside its window, which another window may take.
 pub struct TabDrop {
     pub from: Weak<Window>,
@@ -277,6 +304,7 @@ pub struct Window {
     tab_ranges: RefCell<Vec<(usize, (i32, i32))>>,
     /// The window has the keyboard focus.
     active: Cell<bool>,
+    held_key: HeldKey,
     reconcile_pending: Cell<bool>,
     /// The window's minimum size, in logical pixels, from the first
     /// surface's cell.
@@ -460,6 +488,7 @@ impl Window {
             tab_scroll: Cell::new((0, None)),
             tab_ranges: RefCell::new(Vec::new()),
             active: Cell::new(false),
+            held_key: HeldKey::default(),
             reconcile_pending: Cell::new(false),
             min_size: Cell::new(None),
             initial_size: Cell::new(None),
@@ -1996,6 +2025,9 @@ impl Window {
             WindowEvent::CloseRequested => self.close_request(),
             WindowEvent::Focused(focused) => {
                 self.active.set(focused);
+                if !focused {
+                    self.held_key.clear();
+                }
                 if focused && let Some(window) = self.window() {
                     // ghostty's handleActiveState: an active window needs no attention.
                     window.request_user_attention(None);
@@ -2028,8 +2060,10 @@ impl Window {
 
     fn keyboard(self: &Rc<Self>, event: &KeyEvent) {
         if event.state != ElementState::Pressed {
+            self.held_key.released(event.physical_key);
             return;
         }
+        let repeat = self.held_key.pressed(event.physical_key, event.repeat);
         let press = Press::new(event, self.mods.get());
         let text = event.text.as_ref().map(|t| t.to_string()).filter(|t| !t.chars().any(char::is_control));
         if self.modal.borrow().is_some() {
@@ -2046,7 +2080,7 @@ impl Window {
         let plain = !press.mods.intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER);
         let own = key_char(&press.key).map(String::from);
         let commit = text.filter(|t| plain && Some(t) != own.as_ref() && !matches!(press.key, Key::Named(_)));
-        self.key(pane, press, commit, event.repeat);
+        self.key(pane, press, commit, repeat);
         self.dirty.set(true);
     }
 
