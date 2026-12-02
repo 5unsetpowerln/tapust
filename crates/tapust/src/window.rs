@@ -3221,6 +3221,75 @@ mod tests {
         assert_eq!(g.ancestors[&2], [(0, true)]);
     }
 
+    #[test]
+    fn a_press_of_the_held_key_repeats_it() {
+        use winit::keyboard::KeyCode;
+        let (l, b) = (PhysicalKey::Code(KeyCode::KeyL), PhysicalKey::Code(KeyCode::KeyB));
+        let held = HeldKey::default();
+        assert!(!held.pressed(l, false));
+        // Pressed again without a release, as a compositor's repeat.
+        assert!(held.pressed(l, false));
+        held.released(b);
+        assert!(held.pressed(l, false), "another key's release leaves it held");
+        held.released(l);
+        assert!(!held.pressed(l, false));
+        assert!(!held.pressed(b, false), "another key is a press");
+        assert!(held.pressed(b, true), "winit's mark is a repeat");
+        held.clear();
+        assert!(!held.pressed(b, false), "the focus lost lets it go");
+    }
+
+    /// A key held down repeats its `-r` binding past the repeat time, also
+    /// when its repeats come as presses without a release (a compositor or
+    /// an input method repeating keys itself, which winit does not mark),
+    /// as in the GTK version: prefix and L held move the divider each time.
+    #[test]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+    fn a_held_key_repeats_its_binding() {
+        headless::run("window::tests::held_key_in_sway");
+    }
+
+    #[test]
+    #[ignore = "run in a headless sway by a_held_key_repeats_its_binding"]
+    fn held_key_in_sway() {
+        use winit::keyboard::{KeyCode, KeyLocation};
+        let mut tapust = Tapust::start(COMMAND, None);
+        let win = first_window(&tapust);
+        win.command(split());
+        tapust.wait_until("the split shown", || placed(&win).len() == 2);
+        let pane = win.state.borrow().session.active_pane();
+        let divider = || win.geometry.borrow().dividers[0].rect.0;
+        // A press as the keyboard handler makes it, through the held key.
+        let press = |text: &str, code: KeyCode, mods: ModifiersState| {
+            let press = Press {
+                key: Key::Character(text.into()),
+                code: Some(code),
+                location: KeyLocation::Standard,
+                mods,
+                consumed: mods & ModifiersState::SHIFT,
+                unshifted: text.to_lowercase().chars().next(),
+            };
+            let repeat = win.held_key.pressed(PhysicalKey::Code(code), false);
+            win.key(pane, press, None, repeat);
+        };
+        press("b", KeyCode::KeyB, ModifiersState::CONTROL);
+        win.held_key.released(PhysicalKey::Code(KeyCode::KeyB));
+        let start = divider();
+        press("L", KeyCode::KeyL, ModifiersState::SHIFT);
+        tapust.wait_until("the first resize", || divider() != start);
+        let step = divider() - start;
+        assert!(step > 0, "prefix L moves the divider right");
+        // Past tmux's repeat time, as a key's first repeat comes after its delay.
+        std::thread::sleep(Duration::from_millis(700));
+        for _ in 0..3 {
+            press("L", KeyCode::KeyL, ModifiersState::SHIFT);
+        }
+        win.held_key.released(PhysicalKey::Code(KeyCode::KeyL));
+        // Each resize moves the divider by the same cells, give or take a
+        // pixel of rounding.
+        tapust.wait_until("three more resizes", || (divider() - start - 4 * step).abs() <= 3);
+    }
+
     /// What every pane runs in the headless sway: 30 lines of text, then
     /// nothing while the test runs.
     const COMMAND: &str = "printf 'line %s of the pane\\n' $(seq 30); exec sleep 60";
