@@ -246,6 +246,13 @@ pub(crate) fn prefix_binding(key: Key) -> Option<Binding> {
 }
 
 impl Session {
+    /// Whether keys go to a key table other than the root: the prefix was
+    /// pressed, or a `-r` binding may repeat. They are commands then, not
+    /// text for the pane.
+    pub fn awaits_binding(&self) -> bool {
+        self.keys.table != Table::Root
+    }
+
     /// server_client_handle_key followed by server_client_key_callback;
     /// `repeat` is an automatic repeat of a key held down. A key held after
     /// it ran a prefix binding runs a `-r` binding again for as long as it is

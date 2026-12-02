@@ -293,6 +293,8 @@ pub struct Window {
     grab: Cell<Option<PaneId>>,
     /// The pane whose scrollbar the pointer is over.
     scrollbar_over: Cell<Option<PaneId>>,
+    /// The input method is on: it takes the keys meant as text.
+    ime_on: Cell<bool>,
     /// The input method's cursor area last given: giving it commits the
     /// text input's state, which mutter answers with the preedit again, so
     /// an unchanged one is not given again (as GTK).
@@ -484,6 +486,7 @@ impl Window {
             drag: RefCell::new(None),
             grab: Cell::new(None),
             scrollbar_over: Cell::new(None),
+            ime_on: Cell::new(true),
             ime_area: Cell::new(None),
             tab_scroll: Cell::new((0, None)),
             tab_ranges: RefCell::new(Vec::new()),
@@ -1178,6 +1181,7 @@ impl Window {
     }
 
     fn schedule_tick(self: &Rc<Self>) {
+        self.sync_ime();
         let mut st = self.state.borrow_mut();
         if let Some(old) = st.tick.take() {
             old.remove();
@@ -1194,6 +1198,21 @@ impl Window {
             win.queue_reconcile();
             win.schedule_tick();
         }));
+    }
+
+    /// After the prefix, until tmux's key tables are back at the root,
+    /// keys are commands: the input method is off then and they come as
+    /// they are pressed, so that a key held down repeats as one. An input
+    /// method that has the keyboard (fcitx5) commits a printable key as text
+    /// and repeats it as more text, which tmux takes as new keys past the
+    /// repeat time. (The GTK version took each key before the input method.)
+    fn sync_ime(&self) {
+        let on = !self.state.borrow().session.awaits_binding();
+        if self.ime_on.replace(on) != on
+            && let Some(window) = self.window()
+        {
+            window.set_ime_allowed(on);
+        }
     }
 
     /// Carries out the model's effects.
