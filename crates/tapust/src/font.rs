@@ -116,6 +116,23 @@ pub fn register_embedded_fonts() -> io::Result<()> {
     Ok(())
 }
 
+/// Has Pango lay out the window's text with fontconfig, as on Linux:
+/// Pango's Windows font map draws a character that none of the named fonts
+/// has as a box, where fontconfig falls back to a font that has it, so the
+/// same settings pick the same fonts. The bundled etc/fonts reads the
+/// system's and the user's fonts. The default font map is the thread's, so
+/// this runs on the thread that runs GTK, before it lays out any text and
+/// after the bundled fonts are installed, as fontconfig reads them once.
+#[cfg(windows)]
+pub fn lay_out_with_fontconfig() {
+    use gtk::prelude::Cast;
+    let map = pangocairo::FontMap::for_font_type(pangocairo::cairo::FontType::FontTypeFt)
+        .expect("Pango's fontconfig font map")
+        .downcast::<pangocairo::FontMap>()
+        .expect("a Cairo font map");
+    pangocairo::FontMap::set_default(Some(&map));
+}
+
 /// Whether DirectWrite has a font of the family `name`: crossfont's
 /// DirectWrite rasterizer finds a family by its exact name.
 #[cfg(windows)]

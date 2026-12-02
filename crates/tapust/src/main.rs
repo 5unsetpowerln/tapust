@@ -175,6 +175,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 application.quit();
                 return;
             }
+            // fontconfig reads the fonts once: after the bundled ones are in.
+            #[cfg(windows)]
+            font::lay_out_with_fontconfig();
         }
         gui::App::build(application, command.borrow_mut().take(), layout.borrow_mut().take());
     });
