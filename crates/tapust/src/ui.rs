@@ -263,10 +263,20 @@ pub struct TabLabel {
     pub attention: bool,
 }
 
-/// The tab bar: one row of tabs sharing the window's width, each with its
-/// title and a close button; the selected one in the terminal's background
-/// with an accent line, as kitty's tabs. Returns each tab's x range.
-pub fn tab_bar(c: &mut Canvas, y: i32, bar_width: u32, tabs: &[TabLabel], colors: &Colors) -> Vec<(i32, i32)> {
+/// How many tabs a bar `cols` cells wide shows at once, and each one's
+/// width in cells: tabs share the bar, at most 40 cells each, and at least
+/// 6, past which the bar scrolls.
+pub fn tab_slots(cols: u16, tabs: usize) -> (usize, u16) {
+    let cols = cols.max(1);
+    let each = (cols / tabs.clamp(1, usize::from(u16::MAX)) as u16).clamp(6, 40);
+    (usize::from(cols / each).max(1), each)
+}
+
+/// The tab bar: one row of tabs from the `first`, sharing the window's
+/// width, each with its title and a close button; the selected one in the
+/// terminal's background with an accent line, as kitty's tabs. Returns
+/// each shown tab's index and x range.
+pub fn tab_bar(c: &mut Canvas, y: i32, bar_width: u32, tabs: &[TabLabel], first: usize, colors: &Colors) -> Vec<(usize, (i32, i32))> {
     let (cw, ch) = c.cell;
     let cols = (bar_width / cw).max(1) as u16;
     c.hit((0, y, bar_width, ch), Hit::TabBar);
@@ -274,15 +284,10 @@ pub fn tab_bar(c: &mut Canvas, y: i32, bar_width: u32, tabs: &[TabLabel], colors
     // rectangles go over the text.
     let grid = c.grid(0, y, cols, 1, 0, colors.bar);
     c.frame.grids[grid].pane.2 = bar_width;
-    let n = tabs.len().max(1) as u16;
-    // Tabs share the bar, at most 40 cells each, as wide tabs do.
-    let each = (cols / n).clamp(6, 40);
+    let (shown, each) = tab_slots(cols, tabs.len());
     let mut ranges = Vec::new();
-    for (i, tab) in tabs.iter().enumerate() {
-        let start = i as u16 * each;
-        if start >= cols {
-            break;
-        }
+    for (slot, (i, tab)) in tabs.iter().enumerate().skip(first).take(shown).enumerate() {
+        let start = slot as u16 * each;
         let w = each.min(cols - start);
         let bg = if tab.active { colors.bg } else { colors.bar };
         c.fill(grid, start, 0, w, bg);
@@ -300,12 +305,12 @@ pub fn tab_bar(c: &mut Canvas, y: i32, bar_width: u32, tabs: &[TabLabel], colors
         if tab.active {
             c.rect(x0, y + ch as i32 - 2, px, 2, colors.accent);
         }
-        if i > 0 {
+        if slot > 0 {
             c.rect(x0, y + 3, 1, ch.saturating_sub(6), colors.border);
         }
         c.hit((x0, y, px, ch), Hit::Tab(i));
         c.hit((x0 + (i32::from(w) - 3) * cw as i32, y, 3 * cw, ch), Hit::TabClose(i));
-        ranges.push((x0, x0 + px as i32));
+        ranges.push((i, (x0, x0 + px as i32)));
     }
     ranges
 }
@@ -724,14 +729,29 @@ mod tests {
             TabLabel { title: "one".into(), active: false, attention: false },
             TabLabel { title: "two".into(), active: true, attention: false },
         ];
-        let ranges = tab_bar(&mut c, 0, 400, &tabs, &colors);
-        assert_eq!(ranges, [(0, 200), (200, 400)]);
+        let ranges = tab_bar(&mut c, 0, 400, &tabs, 0, &colors);
+        assert_eq!(ranges, [(0, (0, 200)), (1, (200, 400))]);
         assert_eq!(c.hit_at(50.0, 5.0), Some(Hit::Tab(0)));
         assert_eq!(c.hit_at(385.0, 5.0), Some(Hit::TabClose(1)));
         let row = c.frame.grids[0].row(0);
         let text: String = row.iter().filter(|cell| cell.ch != 0).map(|cell| char::from_u32(cell.ch).unwrap()).collect();
         assert!(text.contains("one") && text.contains("two"), "{text}");
         assert!(c.frame.rects.iter().any(|r| r.color == colors.accent && r.x == 200));
+    }
+
+    #[test]
+    fn tabs_that_do_not_fit_scroll() {
+        // 40 cells hold 6 tabs of 6 cells; the bar shows them from the first.
+        assert_eq!(tab_slots(40, 10), (6, 6));
+        assert_eq!(tab_slots(40, 2), (2, 20));
+        let mut c = Canvas::new((10, 20));
+        let colors = Colors::new(&Config::default());
+        let tabs: Vec<TabLabel> =
+            (0..10).map(|i| TabLabel { title: format!("t{i}"), active: i == 7, attention: false }).collect();
+        let ranges = tab_bar(&mut c, 0, 400, &tabs, 4, &colors);
+        assert_eq!(ranges.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [4, 5, 6, 7, 8, 9]);
+        assert_eq!(ranges[0].1, (0, 60));
+        assert_eq!(c.hit_at(65.0, 5.0), Some(Hit::Tab(5)));
     }
 
     /// The interface's text reaches the screen through the renderer.
@@ -743,7 +763,7 @@ mod tests {
         let mut c = Canvas::new((fonts.cell_width, fonts.cell_height));
         let colors = Colors::new(&Config::default());
         let tabs = [TabLabel { title: "MMMM".into(), active: true, attention: false }];
-        tab_bar(&mut c, 0, 400, &tabs, &colors);
+        tab_bar(&mut c, 0, 400, &tabs, 0, &colors);
         let mut target = render::Target::offscreen(&gpu, 400, 40);
         renderer.draw(&gpu, &mut target, &mut c.frame, (0, 0, 400, 40), true);
         let pixels = target.pixels(&gpu);

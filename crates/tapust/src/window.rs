@@ -268,6 +268,11 @@ pub struct Window {
     grab: Cell<Option<PaneId>>,
     /// The pane whose scrollbar the pointer is over.
     scrollbar_over: Cell<Option<PaneId>>,
+    /// The tab bar's first shown tab, and the selected tab it last scrolled
+    /// into view.
+    tab_scroll: Cell<(usize, Option<u32>)>,
+    /// The index and x range of each tab the bar shows.
+    tab_ranges: RefCell<Vec<(usize, (i32, i32))>>,
     /// The window has the keyboard focus.
     active: Cell<bool>,
     reconcile_pending: Cell<bool>,
@@ -449,6 +454,8 @@ impl Window {
             drag: RefCell::new(None),
             grab: Cell::new(None),
             scrollbar_over: Cell::new(None),
+            tab_scroll: Cell::new((0, None)),
+            tab_ranges: RefCell::new(Vec::new()),
             active: Cell::new(false),
             reconcile_pending: Cell::new(false),
             min_size_set: Cell::new(false),
@@ -2515,15 +2522,17 @@ impl Window {
                 let margin = f64::from(bar.max(self.app.ui_cell(1.0).1)) * 2.0;
                 *out = at.1 < -margin || at.1 > f64::from(bar) + margin || at.0 < -margin || at.0 > f64::from(size.0) + margin;
                 if !*out {
-                    // The tab goes where the pointer is among the tabs.
+                    // The tab goes where the pointer is among the tabs shown.
                     let id = *id;
-                    let windows = self.state.borrow().session.windows();
-                    let count = windows.len().max(1);
-                    let each = f64::from(size.0) / count as f64;
-                    let position = ((at.0 / each).floor().max(0.0) as usize).min(count - 1);
-                    let from = windows.iter().position(|w| w.id == id);
+                    let position = {
+                        let ranges = self.tab_ranges.borrow();
+                        ranges.iter().find(|(_, (_, x1))| at.0 < f64::from(*x1)).or(ranges.last()).map(|(i, _)| *i)
+                    };
+                    let from = self.state.borrow().session.windows().iter().position(|w| w.id == id);
                     drop(drag);
-                    if from.is_some_and(|f| f != position) {
+                    if let (Some(from), Some(position)) = (from, position)
+                        && from != position
+                    {
                         self.place_window(id, position);
                     }
                     self.set_cursor(CursorIcon::Grabbing);
@@ -2859,9 +2868,14 @@ impl Window {
             return;
         }
         if self.ui.borrow().hit_at(at.0, at.1).is_some_and(|h| matches!(h, Hit::Tab(_) | Hit::TabClose(_) | Hit::TabBar)) {
-            // libadwaita's tab bar: the wheel switches tabs.
-            if !precision && dy != 0.0 {
-                self.select_tab(dy > 0.0);
+            // libadwaita's tab bar: the wheel scrolls the tabs that do not
+            // fit, which the next frame keeps in range.
+            let (first, followed) = self.tab_scroll.get();
+            let overflows = self.tab_ranges.borrow().len() < self.state.borrow().session.windows().len();
+            if overflows && dy != 0.0 {
+                let first = if dy > 0.0 { first + 1 } else { first.saturating_sub(1) };
+                self.tab_scroll.set((first, followed));
+                self.dirty.set(true);
             }
             return;
         }
@@ -3010,7 +3024,17 @@ impl Window {
                     TabLabel { title: self.tab_title_in(&st, info), active: info.active, attention: attention.contains(&info.id) }
                 })
                 .collect();
-            ui::tab_bar(&mut c, 0, g.size.0, &tabs, colors);
+            let (shown, _) = ui::tab_slots((g.size.0 / c.cell.0.max(1)) as u16, tabs.len());
+            let active = st.session.windows().iter().position(|w| w.active).unwrap_or(0);
+            let active_id = st.session.windows().get(active).map(|w| w.id);
+            let (mut first, followed) = self.tab_scroll.get();
+            // libadwaita scrolls a tab into view when it is selected.
+            if followed != active_id {
+                first = first.min(active).max((active + 1).saturating_sub(shown));
+            }
+            first = first.min(tabs.len().saturating_sub(shown));
+            self.tab_scroll.set((first, active_id));
+            *self.tab_ranges.borrow_mut() = ui::tab_bar(&mut c, 0, g.size.0, &tabs, first, colors);
         }
         if let Some((text, _)) = self.toasts.borrow().last() {
             ui::toast(&mut c, g.size, text, colors);
