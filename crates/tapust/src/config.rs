@@ -163,8 +163,9 @@ pub struct Stylesheet {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    /// `font-family`: one family, as tapust has no fallback families.
-    pub font_family: Option<String>,
+    /// `font-family`, repeatable: the terminal font, then the families for
+    /// the characters it lacks, in this order, before the system's fallback.
+    pub font_family: Vec<String>,
     pub font_size: f32,
     pub background: Rgb,
     pub foreground: Rgb,
@@ -244,7 +245,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            font_family: None,
+            font_family: Vec::new(),
             font_size: theme::FONT_POINTS,
             background: theme::BACKGROUND,
             foreground: theme::FOREGROUND,
@@ -303,8 +304,12 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn font_family(&self) -> &str {
-        self.font_family.as_deref().unwrap_or_else(|| crate::font::default_family())
+    /// The configured families, or the default terminal font.
+    pub fn font_families(&self) -> Vec<&str> {
+        if self.font_family.is_empty() {
+            return vec![crate::font::default_family()];
+        }
+        self.font_family.iter().map(String::as_str).collect()
     }
 
     /// The terminal's configured colors; a cursor color of the cell's own
@@ -559,16 +564,11 @@ impl Loader<'_> {
         let c = &mut self.config;
         match key {
             "font-family" => match required(value)? {
-                "" => c.font_family = None,
-                _ if c.font_family.is_some() => {
-                    return Err(Error::Message(
-                        "tapust has no fallback font families: set font-family = \"\" before another family".to_owned(),
-                    ));
-                }
+                "" => c.font_family.clear(),
                 family if !(self.font_exists)(family) => {
                     return Err(Error::Hint("no font family has that name".to_owned()));
                 }
-                family => c.font_family = Some(family.to_owned()),
+                family => c.font_family.push(family.to_owned()),
             },
             "font-size" => c.font_size = or_default(value, default.font_size, font_size)?,
             "background" => c.background = or_default(value, default.background, color)?,
@@ -1252,7 +1252,7 @@ mod tests {
         assert_eq!(ok(""), Config::default());
         assert_eq!(ok("\n# only a comment\n\n"), Config::default());
         let c = Config::default();
-        assert_eq!((c.font_family(), c.font_size), ("JetBrains Mono", 12.0));
+        assert_eq!((c.font_families(), c.font_size), (vec!["JetBrains Mono"], 12.0));
         assert_eq!((c.background, c.foreground), (rgb(0x282c34), rgb(0xffffff)));
         assert_eq!(c.palette[1], rgb(0xcc6666));
         assert_eq!(c.tmux_prefix, Some(mux::DEFAULT_PREFIX));
@@ -1272,7 +1272,7 @@ mod tests {
         ));
         assert_eq!(c.font_size, 14.0);
         assert_eq!(c.background, rgb(0x102030));
-        assert_eq!(c.font_family.as_deref(), Some("Fira Code"));
+        assert_eq!(c.font_family, ["Fira Code"]);
         assert_eq!(c.cursor_style_blink, Some(true));
         // Only a value between quotes loses them.
         assert_eq!(errors("foreground = \"#fff"), ["/c/config:1:foreground: invalid value \"\"#fff\""]);
@@ -1351,21 +1351,15 @@ mod tests {
     }
 
     #[test]
-    fn one_font_family_that_fontconfig_has() {
-        assert_eq!(ok("font-family = Fira Code").font_family(), "Fira Code");
-        assert_eq!(ok("font-family = monospace").font_family(), "monospace");
+    fn font_families_repeat_in_order_and_reset() {
+        assert_eq!(ok("font-family = monospace").font_families(), ["monospace"]);
+        let c = ok("font-family = Fira Code\nfont-family = JetBrains Mono");
+        assert_eq!(c.font_families(), ["Fira Code", "JetBrains Mono"]);
         let (c, d) = parse(
-            "font-family = Fira Code\nfont-family = JetBrains Mono\nfont-family = \"\"\n\
-             font-family = JetBrains Mono\nfont-family = \"\"\nfont-family = Comic Sans",
+            "font-family = Fira Code\nfont-family = \"\"\nfont-family = JetBrains Mono\nfont-family = Comic Sans",
         );
-        assert_eq!(c.font_family, None);
-        assert_eq!(
-            d,
-            [
-                "/c/config:2:font-family: tapust has no fallback font families: set font-family = \"\" before another family",
-                "/c/config:6:font-family: invalid value \"Comic Sans\", no font family has that name",
-            ]
-        );
+        assert_eq!(c.font_families(), ["JetBrains Mono"]);
+        assert_eq!(d, ["/c/config:4:font-family: invalid value \"Comic Sans\", no font family has that name"]);
     }
 
     #[test]

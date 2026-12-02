@@ -324,8 +324,8 @@ pub struct Estimate {
 /// ghostty's sync_reset_ms: a synchronized update ends a second after it began.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 
-fn load_fonts(family: &str, points: f32, scale: f64) -> Option<Fonts> {
-    Fonts::new(family, points, scale).inspect_err(|err| eprintln!("tapust: cannot load fonts: {err}")).ok()
+fn load_fonts(families: &[&str], points: f32, scale: f64) -> Option<Fonts> {
+    Fonts::new(families, points, scale).inspect_err(|err| eprintln!("tapust: cannot load fonts: {err}")).ok()
 }
 
 /// The configured background, which the padding and the window show.
@@ -621,7 +621,7 @@ impl Surface {
                 return;
             }
             let scale = area.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale());
-            let Some(fonts) = load_fonts(s.config.borrow().font_family(), s.font_points.get(), scale) else { return };
+            let Some(fonts) = load_fonts(&s.config.borrow().font_families(), s.font_points.get(), scale) else { return };
             s.draw.borrow_mut().renderer = Some(Renderer::new(crate::gl::context(), fonts));
             // After the frame: destroying a context takes about a millisecond.
             glib::idle_add_local_once(crate::gl::drop_warm_context);
@@ -993,7 +993,7 @@ impl Surface {
             // ghostty's content scale callback: a new scale needs fonts
             // rasterized for it.
             if scale != self.font_scale.get()
-                && let Some(fonts) = load_fonts(self.config.borrow().font_family(), self.font_points.get(), scale)
+                && let Some(fonts) = load_fonts(&self.config.borrow().font_families(), self.font_points.get(), scale)
             {
                 renderer.set_fonts(fonts);
                 self.font_scale.set(scale);
@@ -1040,7 +1040,7 @@ impl Surface {
     /// copy-on-select. A size changed with a binding stays, others take the
     /// configured size, which reset_font_size goes back to from now on.
     pub fn apply_config(self: &Rc<Self>, config: Rc<Config>) {
-        let family_changed = config.font_family() != self.config.borrow().font_family();
+        let family_changed = config.font_families() != self.config.borrow().font_families();
         let palette = config.term_palette();
         if let Some(shared) = self.draw.borrow().shared.clone() {
             let mut term = shared.term.lock();
@@ -1084,7 +1084,7 @@ impl Surface {
             self.font_points.set(points);
             return;
         }
-        let Some(fonts) = load_fonts(self.config.borrow().font_family(), points, self.font_scale.get()) else { return };
+        let Some(fonts) = load_fonts(&self.config.borrow().font_families(), points, self.font_scale.get()) else { return };
         {
             let mut d = self.draw.borrow_mut();
             self.area.make_current();
@@ -2178,7 +2178,7 @@ impl Surface {
     /// would hold with them: what a program can start in before the window
     /// is shown.
     pub fn estimate(&self, width: u32, height: u32, scale: f64) -> Option<Estimate> {
-        let fonts = load_fonts(self.config.borrow().font_family(), self.font_points.get(), scale)?;
+        let fonts = load_fonts(&self.config.borrow().font_families(), self.font_points.get(), scale)?;
         let cell = (fonts.cell_width, fonts.cell_height);
         *self.kept_fonts.borrow_mut() = Some(fonts);
         let device = |px: u32| (f64::from(px) * scale).round() as u32;

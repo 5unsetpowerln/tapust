@@ -625,7 +625,7 @@ impl App {
         diagnostics.extend(app.apply_config());
         // The first window's pane takes these, before its window is shown.
         let config = app.config();
-        font::Fonts::preload(config.font_family(), config.font_size, first_scale());
+        font::Fonts::preload(&config.font_families(), config.font_size, first_scale());
         // While the stylesheet is parsed, which creates no thread: creating
         // one waits for the drivers' dlopen to release the loader's lock.
         crate::gl::prepare(&display);

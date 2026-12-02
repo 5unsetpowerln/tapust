@@ -208,10 +208,12 @@ pub struct Fonts(Rc<Loaded>);
 
 pub struct Loaded {
     rasterizer: RefCell<Rasterizer>,
-    family: String,
+    /// The terminal font, then the families for what it lacks, in order.
+    families: Vec<String>,
     /// The em size in pixels, as crossfont sets it in FreeType.
     pixels: f64,
-    faces: [FontKey; 4],
+    /// The faces of each of `families`.
+    faces: Vec<[FontKey; 4]>,
     /// The bundled symbols.
     symbols: Option<FontKey>,
     size: Size,
@@ -234,7 +236,11 @@ impl Deref for Fonts {
     }
 }
 
-type Key = (String, u32, u64);
+type Key = (Vec<String>, u32, u64);
+
+fn key(families: &[&str], points: f32, scale: f64) -> Key {
+    (families.iter().map(|family| (*family).to_owned()).collect(), points.to_bits(), scale.to_bits())
+}
 
 type Loading = JoinHandle<Result<Loaded, crossfont::Error>>;
 
@@ -248,10 +254,10 @@ impl Fonts {
     /// Starts loading a font on another thread, for the `new` that will ask
     /// for it, which then waits for it rather than loading it.
     #[cfg(unix)]
-    pub fn preload(family: &str, points: f32, scale: f64) {
-        let key = (family.to_owned(), points.to_bits(), scale.to_bits());
-        let family = family.to_owned();
-        let load = move || Loaded::new(&family, points, scale);
+    pub fn preload(families: &[&str], points: f32, scale: f64) {
+        let key = key(families, points, scale);
+        let families = key.0.clone();
+        let load = move || Loaded::new(families, points, scale);
         if let Ok(loading) = std::thread::Builder::new().name("font-load".into()).spawn(load) {
             LOADING.with_borrow_mut(|l| l.push((key, loading)));
         }
@@ -260,10 +266,12 @@ impl Fonts {
     /// DirectWrite's objects stay on the thread that made them, so `new`
     /// loads the font where it is asked for.
     #[cfg(windows)]
-    pub fn preload(_: &str, _: f32, _: f64) {}
+    pub fn preload(_: &[&str], _: f32, _: f64) {}
 
-    pub fn new(family: &str, points: f32, scale: f64) -> Result<Fonts, crossfont::Error> {
-        let key = (family.to_owned(), points.to_bits(), scale.to_bits());
+    /// The fonts of `families`: the terminal font, then those for the
+    /// characters it lacks.
+    pub fn new(families: &[&str], points: f32, scale: f64) -> Result<Fonts, crossfont::Error> {
+        let key = key(families, points, scale);
         let held = LOADED.with_borrow(|l| l.iter().find(|(k, _)| *k == key).and_then(|(_, w)| w.upgrade()));
         if let Some(loaded) = held {
             return Ok(Fonts(loaded));
@@ -271,7 +279,7 @@ impl Fonts {
         let loading = LOADING.with_borrow_mut(|l| l.iter().position(|(k, _)| *k == key).map(|i| l.remove(i).1));
         let loaded = match loading {
             Some(loading) => loading.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
-            None => Loaded::new(family, points, scale)?,
+            None => Loaded::new(key.0.clone(), points, scale)?,
         };
         let loaded = Rc::new(loaded);
         LOADED.with_borrow_mut(|l| {
@@ -283,16 +291,11 @@ impl Fonts {
 }
 
 impl Loaded {
-    fn new(family: &str, points: f32, scale: f64) -> Result<Loaded, crossfont::Error> {
+    fn new(families: Vec<String>, points: f32, scale: f64) -> Result<Loaded, crossfont::Error> {
         let mut rasterizer = Rasterizer::new()?;
         let size = Size::new(points * scale as f32);
-        let desc = |slant, weight| FontDesc::new(family, Style::Description { slant, weight });
-        let regular = rasterizer.load_font(&desc(Slant::Normal, Weight::Normal), size)?;
-        // A missing bold or italic face uses the regular one, like other terminals.
-        let mut load = |slant, weight| rasterizer.load_font(&desc(slant, weight), size).unwrap_or(regular);
-        let bold = load(Slant::Normal, Weight::Bold);
-        let italic = load(Slant::Italic, Weight::Normal);
-        let bold_italic = load(Slant::Italic, Weight::Bold);
+        let faces = families.iter().map(|family| load_faces(&mut rasterizer, family, size)).collect::<Result<Vec<_>, _>>()?;
+        let regular = faces[0][0];
 
         // FreeType needs one glyph loaded before the face's metrics are available.
         rasterizer.get_glyph(GlyphKey { font_key: regular, character: 'm', size })?;
@@ -308,9 +311,9 @@ impl Loaded {
             .ok();
         Ok(Loaded {
             rasterizer: RefCell::new(rasterizer),
-            family: family.to_owned(),
+            families,
             pixels: f64::from(size.as_px()),
-            faces: [regular, bold, italic, bold_italic],
+            faces,
             symbols,
             size,
             cell_width,
@@ -325,10 +328,7 @@ impl Loaded {
     /// Rasterizes `ch` in `face`; a character missing from every font yields
     /// the replacement glyph.
     pub fn rasterize(&self, ch: char, face: Face) -> Option<Bitmap> {
-        let font_key = match self.symbols {
-            Some(symbols) if private_use(ch) && !self.has_char(ch) => symbols,
-            _ => self.faces[face],
-        };
+        let font_key = self.font_for(ch, face);
         let found = self.rasterizer.borrow_mut().get_glyph(GlyphKey { font_key, character: ch, size: self.size });
         let glyph = match found {
             Ok(glyph) => glyph,
@@ -345,20 +345,40 @@ impl Loaded {
         self.rasterizer.borrow_mut().get_glyph(key).ok()
     }
 
-    /// Whether the terminal font itself, not a fallback, has `ch`: crossfont
-    /// tells only whether some font has it. Pango's fonts stay on the thread
-    /// that loads them, so this asks on the thread drawing.
-    fn has_char(&self, ch: char) -> bool {
-        use pangocairo::pango::prelude::{FontExt, FontMapExt};
-        let map = pangocairo::FontMap::default();
-        map.load_font(&map.create_context(), &self.description(0)).is_some_and(|font| font.has_char(ch))
+    /// The font for `ch` in `face`: the first of `families` that has it, the
+    /// bundled symbols for a private use character none has, and otherwise
+    /// the terminal font, whose system fallback takes it.
+    fn font_for(&self, ch: char, face: Face) -> FontKey {
+        let private = private_use(ch);
+        if self.faces.len() == 1 && !private {
+            return self.faces[0][face];
+        }
+        if let Some(family) = (0..self.families.len()).find(|&family| self.has_char(family, ch)) {
+            return self.faces[family][face];
+        }
+        match self.symbols {
+            Some(symbols) if private => symbols,
+            _ => self.faces[0][face],
+        }
     }
 
-    /// `face` of the terminal font for Pango.
+    /// Whether the family `families[family]` itself, not a fallback, has
+    /// `ch`: crossfont tells only whether some font has it. Pango's fonts
+    /// stay on the thread that loads them, so this asks on the thread drawing.
+    fn has_char(&self, family: usize, ch: char) -> bool {
+        use pangocairo::pango::prelude::{FontExt, FontMapExt};
+        let map = pangocairo::FontMap::default();
+        let mut desc = pangocairo::pango::FontDescription::new();
+        desc.set_family(&self.families[family]);
+        map.load_font(&map.create_context(), &desc).is_some_and(|font| font.has_char(ch))
+    }
+
+    /// `face` of the terminal font for Pango, with the configured families
+    /// as its fallbacks.
     fn description(&self, face: Face) -> pangocairo::pango::FontDescription {
         use pangocairo::pango;
         let mut desc = pango::FontDescription::new();
-        desc.set_family(&self.family);
+        desc.set_family(&self.families.join(","));
         desc.set_absolute_size(self.pixels * f64::from(pango::SCALE));
         if face & 1 != 0 {
             desc.set_weight(pango::Weight::Bold);
@@ -368,6 +388,15 @@ impl Loaded {
         }
         desc
     }
+}
+
+/// The four faces of `family` (see `face_for`); a missing bold or italic
+/// face uses the regular one, like other terminals.
+fn load_faces(rasterizer: &mut Rasterizer, family: &str, size: Size) -> Result<[FontKey; 4], crossfont::Error> {
+    let desc = |slant, weight| FontDesc::new(family, Style::Description { slant, weight });
+    let regular = rasterizer.load_font(&desc(Slant::Normal, Weight::Normal), size)?;
+    let mut load = |slant, weight| rasterizer.load_font(&desc(slant, weight), size).unwrap_or(regular);
+    Ok([regular, load(Slant::Normal, Weight::Bold), load(Slant::Italic, Weight::Normal), load(Slant::Italic, Weight::Bold)])
 }
 
 /// A private use character means what a font's convention says, which for
@@ -449,7 +478,7 @@ mod tests {
     #[test]
     fn private_use_comes_from_the_bundled_symbols() {
         register_embedded_fonts().unwrap();
-        let fonts = Fonts::new(default_family(), crate::theme::FONT_POINTS, 1.0).unwrap();
+        let fonts = Fonts::new(&[default_family()], crate::theme::FONT_POINTS, 1.0).unwrap();
         let symbols = fonts
             .rasterizer
             .borrow_mut()
