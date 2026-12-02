@@ -1,0 +1,6 @@
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+
+[alias]
+# The Windows installer, tapust's one artifact for Windows.
+windows-installer = "build --release --target x86_64-pc-windows-gnu -p tapust-setup"
