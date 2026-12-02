@@ -97,6 +97,9 @@ pub enum Hit {
 /// rectangle is for lines and bars over the text, never a background.
 pub struct Canvas {
     pub frame: Frame,
+    /// What goes under the interface and over the panes: the veils of the
+    /// unfocused splits, drawn in a pass of their own.
+    pub under: Frame,
     pub cell: (u32, u32),
     hits: Vec<((i32, i32, u32, u32), Hit)>,
 }
@@ -162,7 +165,7 @@ pub fn wrap(text: &str, cols: usize) -> Vec<String> {
 
 impl Canvas {
     pub fn new(cell: (u32, u32)) -> Canvas {
-        Canvas { frame: Frame::new([0; 4], 255), cell, hits: Vec::new() }
+        Canvas { frame: Frame::new([0; 4], 255), under: Frame::new([0; 4], 255), cell, hits: Vec::new() }
     }
 
     /// A grid of `cols` x `rows` cells at (`x`, `y`) in a box `pad` pixels
@@ -611,7 +614,8 @@ pub fn pane_overlays(c: &mut Canvas, pane: PaneId, rect: (i32, i32, u32, u32), o
     let (x, y, w, h) = rect;
     let (cw, ch) = c.cell;
     if let Some((fill, opacity)) = o.veil {
-        c.rect(x, y, w, h, Colors::with_alpha([fill[0], fill[1], fill[2], 255], opacity));
+        let color = Colors::with_alpha([fill[0], fill[1], fill[2], 255], opacity);
+        c.under.rects.push(Rect { x, y, w, h, color });
     }
     if let Some(progress) = o.progress {
         let color = if progress.error { colors.danger } else { colors.accent };

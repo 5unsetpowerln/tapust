@@ -2912,6 +2912,7 @@ impl Window {
             surface.render(&gpu, format, &mut target);
         }
         let mut canvas = canvas;
+        os.ui.draw(&gpu, &mut target, &mut canvas.under, viewport, false);
         os.ui.draw(&gpu, &mut target, &mut canvas.frame, viewport, false);
         *self.ui.borrow_mut() = canvas;
         if let Some(mut modal) = modal {
@@ -2930,7 +2931,7 @@ impl Window {
         let mut c = Canvas::new(self.app.ui_cell(g.scale));
         for d in &g.dividers {
             let (x, y, w, h) = d.rect;
-            c.rect(x, y, w, h, colors.border);
+            c.under.rects.push(render::frame::Rect { x, y, w, h, color: colors.border });
             let grab = if d.horizontal {
                 (x - DIVIDER_GRAB, y, w + 2 * DIVIDER_GRAB as u32, h)
             } else {
