@@ -88,8 +88,6 @@ pub enum Hit {
     BannerClose(PaneId),
     DragHandle(PaneId),
     Scrollbar(PaneId),
-    /// A split divider, by its in-order index in the tab's tree.
-    Divider(usize),
 }
 
 /// A frame of the interface and what its widgets cover. The renderer draws

@@ -50,8 +50,9 @@ pub const DROP_WAIT: Duration = Duration::from_millis(300);
 /// A rectangle in device pixels: x, y, width, height.
 type PixelRect = (i32, i32, u32, u32);
 
-/// The pixels on each side of a divider that take a drag.
-const DIVIDER_GRAB: i32 = 3;
+/// The pixels on each side of a divider that take the pointer (GTK's paned
+/// handle's HANDLE_EXTRA_SIZE).
+const DIVIDER_GRAB: i32 = 6;
 
 pub struct Pane {
     pub surface: Rc<Surface>,
@@ -2467,6 +2468,13 @@ impl Window {
             self.set_cursor(CursorIcon::Default);
             return;
         }
+        // A divider takes the pointer before what is under it in the panes,
+        // as GTK's paned does in the capture phase.
+        if let Some(d) = self.divider_at(at) {
+            self.hover_scrollbar(None);
+            self.set_cursor(if d.horizontal { CursorIcon::ColResize } else { CursorIcon::RowResize });
+            return;
+        }
         let hit = self.ui.borrow().hit_at(at.0, at.1);
         self.hover_scrollbar(match hit {
             Some(Hit::Scrollbar(pane)) => Some(pane),
@@ -2482,10 +2490,6 @@ impl Window {
                 self.set_cursor(icon);
                 return;
             }
-        }
-        if let Some(d) = self.divider_at(at) {
-            self.set_cursor(if d.horizontal { CursorIcon::ColResize } else { CursorIcon::RowResize });
-            return;
         }
         if let Some((surface, (x, y, _, _))) = self.pane_at(at) {
             surface.pointer_moved(at.0 - f64::from(x), at.1 - f64::from(y), mods);
@@ -2593,6 +2597,8 @@ impl Window {
         };
         if state == ElementState::Released {
             if button == MouseButton::Left && self.drag_released(at) {
+                // The pointer shows again what is under it.
+                self.pointer_moved(at);
                 return;
             }
             if let (Some(pane), Some(b)) = (self.grab.get(), pane_button) {
@@ -2607,6 +2613,12 @@ impl Window {
         }
         if self.modal.borrow().is_some() {
             self.modal_click(at, button);
+            return;
+        }
+        if button == MouseButton::Left
+            && let Some(divider) = self.divider_at(at)
+        {
+            *self.drag.borrow_mut() = Some(Drag::Divider(divider));
             return;
         }
         let hit = self.ui.borrow().hit_at(at.0, at.1);
@@ -2683,12 +2695,6 @@ impl Window {
                 }
             }
             _ => {}
-        }
-        if button == MouseButton::Left
-            && let Some(divider) = self.divider_at(at)
-        {
-            *self.drag.borrow_mut() = Some(Drag::Divider(divider));
-            return;
         }
         if let (Some((surface, (x, y, _, _))), Some(b)) = (self.pane_at(at), pane_button) {
             self.grab.set(Some(surface.pane));
@@ -2984,12 +2990,6 @@ impl Window {
         for d in &g.dividers {
             let (x, y, w, h) = d.rect;
             c.under.rects.push(render::frame::Rect { x, y, w, h, color: colors.border });
-            let grab = if d.horizontal {
-                (x - DIVIDER_GRAB, y, w + 2 * DIVIDER_GRAB as u32, h)
-            } else {
-                (x, y - DIVIDER_GRAB, w, h + 2 * DIVIDER_GRAB as u32)
-            };
-            c.hit(grab, Hit::Divider(d.index));
         }
         let st = self.state.borrow();
         for (pane, rect) in &g.panes {
