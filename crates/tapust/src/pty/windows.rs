@@ -22,8 +22,8 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTUPINFOEXW, SetEvent, UpdateProcThreadAttribute,
-    WaitForMultipleObjects,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent,
+    UpdateProcThreadAttribute, WaitForMultipleObjects,
 };
 
 use super::winargs;
@@ -213,6 +213,9 @@ impl Pty {
         });
         let mut info: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        // No standard handles of tapust's (a file it was started with, say):
+        // the child takes the pseudoconsole's, as Windows Terminal starts it.
+        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         info.lpAttributeList = list;
         let mut command = wide(OsStr::new(line));
         let environment = environment();
