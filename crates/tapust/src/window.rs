@@ -265,6 +265,8 @@ pub struct Window {
     /// The pane a button went down in, which gets the pointer until it
     /// goes up (GTK's implicit grab).
     grab: Cell<Option<PaneId>>,
+    /// The pane whose scrollbar the pointer is over.
+    scrollbar_over: Cell<Option<PaneId>>,
     /// The window has the keyboard focus.
     active: Cell<bool>,
     reconcile_pending: Cell<bool>,
@@ -445,6 +447,7 @@ impl Window {
             pointer: Cell::new(None),
             drag: RefCell::new(None),
             grab: Cell::new(None),
+            scrollbar_over: Cell::new(None),
             active: Cell::new(false),
             reconcile_pending: Cell::new(false),
             min_size_set: Cell::new(false),
@@ -1984,6 +1987,7 @@ impl Window {
             WindowEvent::CursorEntered { .. } => self.app.offer_drop(self),
             WindowEvent::CursorLeft { .. } => {
                 if self.drag.borrow().is_none() && self.grab.get().is_none() {
+                    self.hover_scrollbar(None);
                     self.pointer.set(None);
                     self.dirty.set(true);
                 }
@@ -2415,6 +2419,18 @@ impl Window {
         })
     }
 
+    /// The pointer is over this pane's scrollbar, or over none.
+    fn hover_scrollbar(&self, pane: Option<PaneId>) {
+        let old = self.scrollbar_over.replace(pane);
+        if old != pane {
+            for (id, over) in [(old, false), (pane, true)] {
+                if let Some(surface) = id.and_then(|id| self.surface(id)) {
+                    surface.set_scrollbar_over(over);
+                }
+            }
+        }
+    }
+
     fn set_cursor(&self, icon: CursorIcon) {
         if let Some(os) = self.os.borrow().as_ref()
             && os.cursor.replace(icon) != icon
@@ -2447,20 +2463,19 @@ impl Window {
             self.dirty.set(true);
         }
         if self.modal.borrow().is_some() {
+            self.hover_scrollbar(None);
             self.set_cursor(CursorIcon::Default);
             return;
         }
         let hit = self.ui.borrow().hit_at(at.0, at.1);
+        self.hover_scrollbar(match hit {
+            Some(Hit::Scrollbar(pane)) => Some(pane),
+            _ => None,
+        });
         if let Some(hit) = hit {
             let icon = match hit {
                 Hit::SearchEntry(_) => CursorIcon::Text,
                 Hit::DragHandle(_) => CursorIcon::Grab,
-                Hit::Scrollbar(pane) => {
-                    if let Some(surface) = self.surface(pane) {
-                        surface.show_scrollbar();
-                    }
-                    CursorIcon::Default
-                }
                 _ => CursorIcon::Default,
             };
             if !matches!(hit, Hit::Scrollbar(_)) {
@@ -2663,7 +2678,7 @@ impl Window {
                     && let Some((top, _, _)) = surface.scrollbar()
                 {
                     *self.drag.borrow_mut() = Some(Drag::Scrollbar { pane, from_y: at.1, from_top: top as f64 });
-                    surface.show_scrollbar();
+                    surface.sync_scrollbar();
                     return;
                 }
             }

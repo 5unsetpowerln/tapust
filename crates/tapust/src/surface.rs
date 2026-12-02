@@ -198,8 +198,11 @@ pub struct Surface {
     preedit: RefCell<Option<String>>,
     /// The pointer over the pane, in device pixels from its top left.
     pointer: Cell<(f64, f64)>,
-    /// The scrollbar shows until then, after a scroll or while hovered.
+    /// The scrollbar shows until then, after the view moved or the pointer
+    /// moved over the pane.
     scrollbar_until: Cell<Option<Instant>>,
+    /// The pointer is over the scrollbar, which stays while it is.
+    scrollbar_over: Cell<bool>,
     /// Wheel movement not yet worth a row (ghostty's pending_scroll_y).
     pending_scroll: Cell<f64>,
     /// Horizontal touchpad movement toward a tab switch, and the timer that
@@ -304,9 +307,9 @@ pub struct Estimate {
 /// ghostty's sync_reset_ms: a synchronized update ends a second after it began.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How long the scrollbar shows after the view moved, as GTK's overlay
-/// scrollbar does.
-const SCROLLBAR_SHOWN: Duration = Duration::from_millis(1000);
+/// How long the scrollbar shows after it appeared (GTK's overlay scrollbar's
+/// INDICATOR_FADE_OUT_DELAY).
+const SCROLLBAR_SHOWN: Duration = Duration::from_millis(2000);
 
 fn load_fonts(family: &str, points: f32, scale: f64) -> Option<Fonts> {
     Fonts::new(family, points, scale).inspect_err(|err| eprintln!("tapust: cannot load fonts: {err}")).ok()
@@ -408,6 +411,7 @@ impl Surface {
             preedit: RefCell::new(None),
             pointer: Cell::new((0.0, 0.0)),
             scrollbar_until: Cell::new(None),
+            scrollbar_over: Cell::new(false),
             pending_scroll: Cell::new(0.0),
             pending_swipe: Cell::new(0.0),
             swipe_reset: RefCell::new(None),
@@ -1068,6 +1072,10 @@ impl Surface {
     /// reports, or dragging the selection with the left button.
     pub fn pointer_moved(self: &Rc<Self>, x: f64, y: f64, mods: mouse::Mods) {
         self.pointer.set((x, y));
+        // GTK's overlay scrollbar shows when the pointer moves over the pane.
+        if !self.scrollbar_shown(Instant::now()) {
+            self.sync_scrollbar();
+        }
         self.mods.set(mods);
         self.update_hover();
         let held = self.buttons.get();
@@ -1249,18 +1257,31 @@ impl Surface {
         self.queue_render();
     }
 
-    /// Shows the scrollbar while the pointer is over it.
-    pub fn show_scrollbar(&self) {
-        self.sync_scrollbar();
+    /// The pointer is over the scrollbar, or left it.
+    pub fn set_scrollbar_over(&self, over: bool) {
+        if self.scrollbar_over.replace(over) != over {
+            self.queue_render();
+        }
+    }
+
+    /// Whether the scrollbar shows at `now`, forgetting a time that passed
+    /// so that it no longer asks the window to draw.
+    fn scrollbar_shown(&self, now: Instant) -> bool {
+        let shown = self.scrollbar_until.get().is_some_and(|until| now < until);
+        if !shown {
+            self.scrollbar_until.set(None);
+        }
+        shown || self.scrollbar_over.get()
     }
 
     /// The scrollback position: the top row shown, the rows there are and
-    /// the rows shown.
+    /// the rows shown; none without scrollback.
     pub fn scrollbar(&self) -> Option<(usize, usize, usize)> {
         let d = self.draw.borrow();
         let term = d.shared.as_ref()?.term.lock();
         let history = term.history_len();
-        Some((history - term.view_offset(), history + usize::from(term.rows()), usize::from(term.rows())))
+        let rows = usize::from(term.rows());
+        (history > 0).then(|| (history - term.view_offset(), history + rows, rows))
     }
 
     /// ghostty's scroll_to_row from the scrollbar: `value` is the top row.
@@ -1752,7 +1773,7 @@ impl Surface {
         });
         let prompt = self.copy_prompt.borrow().clone();
         let copy_label = prompt.or_else(|| self.copy.borrow().as_ref().and_then(CopyMode::position));
-        let scrollbar = self.scrollbar_until.get().filter(|&until| now < until).and_then(|_| self.scrollbar());
+        let scrollbar = self.scrollbar_shown(now).then(|| self.scrollbar()).flatten();
         Overlays {
             veil,
             progress: self.progress.get(),
@@ -1801,6 +1822,21 @@ mod tests {
         let tall = layout(100, 199, (10, 20), two, PaddingBalance::True);
         assert_eq!(tall, ((9, 9), Padding { top: 7, bottom: 11, left: 5, right: 5 }));
         assert_eq!(layout(5, 5, (10, 20), two, PaddingBalance::Equal).0, (1, 1));
+    }
+
+    #[test]
+    fn a_scrollbar_that_went_asks_for_no_more_frames() {
+        let surface = Surface::new(0, Rc::new(Config::default()), 12.0, 1.0, Rc::new(|_| false));
+        surface.sync_scrollbar();
+        assert!(surface.next_change().is_some_and(|at| at > Instant::now()));
+        surface.scrollbar_until.set(Some(Instant::now() - Duration::from_millis(1)));
+        // The frame drawn once the time passed hides it, and none follows.
+        surface.overlays();
+        assert_eq!(surface.next_change(), None);
+        // The pointer over it keeps it without a timer.
+        surface.set_scrollbar_over(true);
+        assert!(surface.scrollbar_shown(Instant::now()));
+        assert_eq!(surface.next_change(), None);
     }
 
     #[test]

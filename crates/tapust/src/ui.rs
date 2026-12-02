@@ -648,18 +648,13 @@ pub fn pane_overlays(c: &mut Canvas, pane: PaneId, rect: (i32, i32, u32, u32), o
         };
         c.rect(dx, dy, dw, dh, Colors::with_alpha(colors.accent, 0.35));
     }
-    if let Some((top, total, shown)) = o.scrollbar
-        && total > shown
-    {
+    if let Some((top, total, shown)) = o.scrollbar {
         let track = h.saturating_sub(4);
         let thumb = ((f64::from(track) * shown as f64 / total as f64).round() as u32).max(ch.min(track));
         let at = ((f64::from(track - thumb) * top as f64 / (total - shown) as f64).round()) as i32;
         let sw = (cw / 2).max(4);
         c.rect(x + w as i32 - sw as i32 - 2, y + 2 + at, sw, thumb, Colors::with_alpha(colors.fg, 0.45));
-    }
-    if o.split || o.scrollbar.is_some() {
-        let sw = cw;
-        c.hit((x + w as i32 - sw as i32, y, sw, h), Hit::Scrollbar(pane));
+        c.hit((x + w as i32 - cw as i32, y, cw, h), Hit::Scrollbar(pane));
     }
     if let Some((cols, rows)) = o.resize {
         let text = format!("{cols} x {rows}");
