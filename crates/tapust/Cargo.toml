@@ -16,7 +16,8 @@ mux = { package = "tapust-mux", path = "../mux", default-features = false }
 font = { package = "tapust-font", path = "../font" }
 render = { package = "tapust-render", path = "../render" }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
-smithay-clipboard = "0.7"
+# The clipboard: data devices on its own queue of winit's connection.
+sctk = { package = "smithay-client-toolkit", version = "0.20", default-features = false, features = ["calloop"] }
 wgpu = { version = "30", default-features = false }
 notify-rust = { version = "4", default-features = false, features = ["z"] }
 open = "5"
