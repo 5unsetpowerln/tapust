@@ -367,6 +367,29 @@ fn cursor_at(term: &Terminal, grid: usize, x: u16, y: u16, style: CursorStyle, c
 mod tests {
     use super::*;
 
+    // The theme's search colors, a color of the cell among them.
+    #[test]
+    fn search_matches_take_the_themes_colors() {
+        let mut t = Terminal::new(12, 2, 10);
+        t.feed(b"\x1b[31mabc\x1b[0m abc");
+        let matches = t.search("abc");
+        let mut config = Config::default();
+        config.scheme.search = crate::scheme::Search {
+            foreground: TerminalColor::Rgb(Rgb { r: 1, g: 2, b: 3 }),
+            background: TerminalColor::CellForeground,
+            selected_foreground: TerminalColor::CellBackground,
+            selected_background: TerminalColor::Rgb(Rgb { r: 4, g: 5, b: 6 }),
+        };
+        let mut grid = Grid::new(0, (0, 0, 120, 40), (0, 0), (12, 2), [0; 4]);
+        copy_pane(&mut grid, &mut t, true, &matches, Some(1), None, &config);
+        let p = t.palette().clone();
+        let cell = |x: usize| (grid.row(0)[x].fg, grid.row(0)[x].bg);
+        // The red match: its own foreground behind the theme's text.
+        assert_eq!(cell(0), ([1, 2, 3, 255], rgba(p.indexed[1])));
+        // The selected one: its own background as text on the theme's color.
+        assert_eq!(cell(4), (rgba(p.background), [4, 5, 6, 255]));
+    }
+
     #[test]
     fn search_matches_are_highlighted_under_the_selection() {
         let mut t = Terminal::new(12, 2, 10);

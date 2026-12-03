@@ -752,6 +752,41 @@ mod tests {
         assert_eq!(c.hit_at(150.0, 50.0), None);
     }
 
+    // A theme without [ui] and [tab-bar] has the colors mixed from the
+    // terminal's as before, and the tabs take the interface's.
+    #[test]
+    fn unset_interface_colors_are_mixed_from_the_terminals() {
+        let config = Config::default();
+        let c = Colors::new(&config);
+        let (bg, fg) = ([0x28, 0x2c, 0x34, 255], [255; 4]);
+        let palette = |i: usize| rgb(config.scheme.palette[i]);
+        assert_eq!((c.bg, c.fg, c.bar), (bg, fg, [53, 57, 64, 255]));
+        assert_eq!((c.dim, c.panel, c.selected), (mix(bg, fg, 0.55), mix(bg, fg, 0.10), mix(c.panel, fg, 0.18)));
+        assert_eq!((c.divider, c.border), (mix(bg, fg, 0.30), mix(bg, fg, 0.30)));
+        assert_eq!((c.accent, c.danger, c.success), (palette(4), palette(1), palette(2)));
+        assert_eq!((c.tab_bg, c.tab_fg, c.tab_dim), (c.bg, c.fg, c.dim));
+        assert_eq!((c.tab_indicator, c.tab_attention), (c.accent, c.danger));
+    }
+
+    // A theme's colors win; the tabs follow the interface's colors it sets,
+    // and the interface's border the pane dividers' until it sets its own.
+    #[test]
+    fn a_themes_interface_colors_win() {
+        let color = |v: u8| Rgb { r: v, g: v, b: v };
+        let mut config = Config::default();
+        config.scheme.ui.background = Some(color(1));
+        config.scheme.ui.accent = Some(color(2));
+        config.scheme.tab_bar.active_foreground = Some(color(3));
+        config.scheme.split_divider = Some(color(4));
+        let c = Colors::new(&config);
+        assert_eq!((c.bg, c.tab_bg), ([1, 1, 1, 255], [1, 1, 1, 255]));
+        assert_eq!((c.accent, c.tab_indicator), ([2, 2, 2, 255], [2, 2, 2, 255]));
+        assert_eq!((c.fg, c.tab_fg), ([255; 4], [3, 3, 3, 255]));
+        assert_eq!((c.divider, c.border), ([4, 4, 4, 255], [4, 4, 4, 255]));
+        config.scheme.ui.border = Some(color(5));
+        assert_eq!(Colors::new(&config).border, [5, 5, 5, 255]);
+    }
+
     #[test]
     fn tabs_share_the_bar_and_mark_the_active_one() {
         let mut c = Canvas::new((10, 20));

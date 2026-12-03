@@ -412,6 +412,113 @@ mod tests {
         Rgb { r: (v >> 16) as u8, g: (v >> 8) as u8, b: v as u8 }
     }
 
+    fn fails(extension: &str, text: &str) -> (Option<(usize, usize)>, String) {
+        let failure = parse(extension, text.as_bytes()).unwrap_err();
+        (failure.at, failure.message)
+    }
+
+    // One theme, written in each format, has the same colors.
+    #[test]
+    fn the_four_formats_read_the_same_theme() {
+        let toml = r##"
+background = "#102030"
+foreground = "white"
+cursor = "cell-foreground"
+split-divider = "#abc"
+
+[palette]
+1 = "#ff0000"
+255 = "#010203"
+
+[search]
+selected-background = "cell-background"
+
+[tab-bar]
+indicator = "#00ff00"
+
+[ui]
+panel = "#333333"
+"##;
+        let yaml = r##"
+background: "#102030"
+foreground: white
+cursor: cell-foreground
+split-divider: "#abc"
+palette:
+  1: "#ff0000"
+  255: "#010203"
+search:
+  selected-background: cell-background
+tab-bar:
+  indicator: "#00ff00"
+ui:
+  panel: "#333333"
+"##;
+        let json = r##"{"background": "#102030", "foreground": "white", "cursor": "cell-foreground",
+            "split-divider": "#abc", "palette": {"1": "#ff0000", "255": "#010203"},
+            "search": {"selected-background": "cell-background"}, "tab-bar": {"indicator": "#00ff00"},
+            "ui": {"panel": "#333333", "accent": null}}"##;
+        let jsonc = r##"{
+            // The base.
+            "background": "#102030", "foreground": "white", "cursor": "cell-foreground",
+            "split-divider": "#abc", /* the palette */ "palette": {"1": "#ff0000", "255": "#010203",},
+            "search": {"selected-background": "cell-background"}, "tab-bar": {"indicator": "#00ff00"},
+            "ui": {"panel": "#333333"},
+        }"##;
+        let scheme = parse("toml", toml.as_bytes()).unwrap();
+        let mut palette = theme::palette();
+        (palette[1], palette[255]) = (rgb(0xff0000), rgb(0x010203));
+        let expected = Scheme {
+            background: rgb(0x102030),
+            foreground: rgb(0xffffff),
+            palette,
+            cursor: Some(TerminalColor::CellForeground),
+            split_divider: Some(rgb(0xaabbcc)),
+            search: Search { selected_background: TerminalColor::CellBackground, ..Search::default() },
+            tab_bar: TabBar { indicator: Some(rgb(0x00ff00)), ..TabBar::default() },
+            ui: Ui { panel: Some(rgb(0x333333)), ..Ui::default() },
+            ..Scheme::default()
+        };
+        assert_eq!(scheme, expected);
+        for (extension, text) in [("yaml", yaml), ("yml", yaml), ("json", json), ("jsonc", jsonc)] {
+            assert_eq!(parse(extension, text.as_bytes()), Ok(expected.clone()), "{extension}");
+        }
+    }
+
+    // A theme that sets nothing has tapust's colors.
+    #[test]
+    fn an_empty_theme_is_the_default() {
+        for (extension, text) in [("toml", ""), ("yaml", ""), ("json", "{}"), ("jsonc", "{ /* none */ }")] {
+            assert_eq!(parse(extension, text.as_bytes()), Ok(Scheme::default()), "{extension}");
+        }
+    }
+
+    // What cannot be read is said where it is, by line and column.
+    #[test]
+    fn errors_say_where_they_are() {
+        let unknown = |at, list: &str| {
+            (Some(at), format!("unknown field `bogus`, expected one of {}", list))
+        };
+        let quoted = "`background`, `foreground`, `palette`, `cursor`, `cursor-text`, `selection-foreground`, \
+            `selection-background`, `split-divider`, `unfocused-split-fill`, `search`, `tab-bar`, `ui`";
+        assert_eq!(fails("toml", "background = \"#123456\"\nbogus = 1\n"), unknown((2, 1), quoted));
+        assert_eq!(fails("yaml", "background: \"#123456\"\nbogus: 1\n"), unknown((2, 1), &quoted.replace('`', "")));
+        assert_eq!(fails("json", "{\"background\": \"#123456\",\n \"bogus\": 1}"), unknown((2, 8), quoted));
+        let invalid = |at| (Some(at), "invalid color \"nope\"".to_owned());
+        assert_eq!(fails("toml", "[ui]\naccent = \"nope\"\n"), invalid((2, 10)));
+        assert_eq!(fails("yaml", "ui:\n  accent: nope\n"), invalid((2, 11)));
+        assert_eq!(fails("json", "{\"ui\": {\"accent\": \"nope\"}}"), invalid((1, 25)));
+        assert_eq!(fails("jsonc", "// a\n{\"ui\": {\"accent\": \"nope\"}}"), invalid((2, 25)));
+        assert_eq!(
+            fails("yaml", "palette:\n  0: \"#000000\"\n  300: \"#000000\"\n"),
+            (Some((3, 3)), "invalid value: integer `300`, expected a palette index from 0 to 255".to_owned())
+        );
+        assert_eq!(fails("toml", "background = \n").0, Some((1, 14)));
+        assert_eq!(fails("json", "{\"background\": ").0, Some((1, 15)));
+        assert_eq!(parse("toml", b"a = 1\n\xff").unwrap_err(), Failure { at: Some((2, 1)), message: "it is not UTF-8".to_owned() });
+        assert_eq!(fails("ini", "").1, "a theme file ends in .toml, .yaml, .yml, .json, .jsonc");
+    }
+
     #[test]
     fn colors_read_as_ghosttys_rgb_parse() {
         for (text, v) in [
@@ -437,4 +544,14 @@ mod tests {
         }
     }
 
+    // A JSONC comment's slashes in a string stay, and a comma before a
+    // closing bracket goes even with a comment between.
+    #[test]
+    fn jsonc_comments_and_trailing_commas_become_spaces() {
+        let text = "{\"a\": \"// not /* a comment\", // one\n\"b\": [1, 2, /* x */ ], \"c\": \"\\\"//\",\n}";
+        let json = jsonc_to_json(text);
+        assert_eq!(json.len(), text.len());
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value, serde_json::json!({"a": "// not /* a comment", "b": [1, 2], "c": "\"//"}));
+    }
 }

@@ -1065,6 +1065,30 @@ mod tests {
         }
     }
 
+    // Colors are the theme file's alone.
+    #[test]
+    fn colors_cannot_be_set_here() {
+        for key in ["background", "foreground", "palette", "cursor-color", "cursor-text", "selection-foreground",
+            "selection-background", "unfocused-split-fill", "split-divider-color"]
+        {
+            let message = format!("/c/config:1:{key}: colors are set in the theme file that theme names");
+            assert_eq!(errors(&format!("{key} = #102030")), std::slice::from_ref(&message));
+            assert_eq!(errors(key), [message]);
+        }
+    }
+
+    // The terminal's cursor color is the theme's when it is a color, not
+    // the cell's colors, which only the drawing knows.
+    #[test]
+    fn the_terminals_cursor_is_a_themes_color() {
+        let mut c = Config::default();
+        assert_eq!(c.term_palette().cursor, None);
+        c.scheme.cursor = Some(scheme::TerminalColor::Rgb(rgb(0xffffff)));
+        assert_eq!(c.term_palette().cursor, Some(rgb(0xffffff)));
+        c.scheme.cursor = Some(scheme::TerminalColor::CellForeground);
+        assert_eq!(c.term_palette().cursor, None);
+    }
+
     #[test]
     fn cursor_style_and_blink() {
         let c = ok("cursor-style = block_hollow\ncursor-style-blink = false");

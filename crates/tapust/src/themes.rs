@@ -70,4 +70,13 @@ mod tests {
         assert_eq!(bundled("Nope"), None);
     }
 
+    // Every bundled theme is a theme file tapust reads.
+    #[test]
+    fn every_bundled_theme_reads() {
+        let tar = gunzip(ARCHIVE);
+        for (path, data) in files(&tar) {
+            let theme = crate::scheme::parse("toml", data);
+            assert!(name(path).is_some() && theme.is_ok(), "{path}: {theme:?}");
+        }
+    }
 }
