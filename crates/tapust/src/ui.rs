@@ -263,19 +263,17 @@ pub struct TabLabel {
     pub attention: bool,
 }
 
-/// How many tabs a bar `cols` cells wide shows at once, and each one's
-/// width in cells: tabs share the bar, at most 40 cells each, and at least
-/// 6, past which the bar scrolls.
-pub fn tab_slots(cols: u16, tabs: usize) -> (usize, u16) {
-    let cols = cols.max(1);
-    let each = (cols / tabs.clamp(1, usize::from(u16::MAX)) as u16).clamp(6, 40);
-    (usize::from(cols / each).max(1), each)
+/// How many tabs a bar `cols` cells wide shows at once: as libadwaita's
+/// tab bar with its tabs expanded, they share the whole bar, down to 6
+/// cells each, past which the bar scrolls.
+pub fn tab_slots(cols: u16, tabs: usize) -> usize {
+    tabs.clamp(1, usize::from((cols / 6).max(1)))
 }
 
 /// The tab bar: one row of tabs from the `first`, sharing the window's
-/// width, each with its title and a close button; the selected one in the
-/// terminal's background with an accent line, as kitty's tabs. Returns
-/// each shown tab's index and x range.
+/// whole width, each with its title and a close button; the selected one
+/// in the terminal's background with an accent line, as kitty's tabs.
+/// Returns each shown tab's index and x range.
 pub fn tab_bar(c: &mut Canvas, y: i32, bar_width: u32, tabs: &[TabLabel], first: usize, colors: &Colors) -> Vec<(usize, (i32, i32))> {
     let (cw, ch) = c.cell;
     let cols = (bar_width / cw).max(1) as u16;
@@ -284,13 +282,22 @@ pub fn tab_bar(c: &mut Canvas, y: i32, bar_width: u32, tabs: &[TabLabel], first:
     // rectangles go over the text.
     let grid = c.grid(0, y, cols, 1, 0, colors.bar);
     c.frame.grids[grid].pane.2 = bar_width;
-    let (shown, each) = tab_slots(cols, tabs.len());
+    let shown = tab_slots(cols, tabs.len());
+    // The tabs split the cells; the last also takes the pixels past them.
+    let edge = |slot: usize| (usize::from(cols) * slot / shown) as u16;
     let mut ranges = Vec::new();
     for (slot, (i, tab)) in tabs.iter().enumerate().skip(first).take(shown).enumerate() {
-        let start = slot as u16 * each;
-        let w = each.min(cols - start);
+        let start = edge(slot);
+        let w = edge(slot + 1) - start;
+        let x0 = i32::from(start) * cw as i32;
+        let end = i32::from(start + w) * cw as i32;
+        let x1 = if slot + 1 == shown { bar_width as i32 } else { end };
+        let px = (x1 - x0) as u32;
         let bg = if tab.active { colors.bg } else { colors.bar };
         c.fill(grid, start, 0, w, bg);
+        if tab.active && x1 > end {
+            c.rect(end, y, (x1 - end) as u32, ch, colors.bg);
+        }
         let fg = match (tab.active, tab.attention) {
             (_, true) => colors.danger,
             (true, false) => colors.fg,
@@ -300,8 +307,6 @@ pub fn tab_bar(c: &mut Canvas, y: i32, bar_width: u32, tabs: &[TabLabel], first:
         let left = start + (w.saturating_sub(3).saturating_sub(width(&title) as u16)) / 2;
         c.text(grid, left.max(start + 1), 0, &title, fg, tab.active);
         c.text(grid, start + w - 2, 0, "\u{d7}", colors.dim, false);
-        let x0 = i32::from(start) * cw as i32;
-        let px = u32::from(w) * cw;
         if tab.active {
             c.rect(x0, y + ch as i32 - 2, px, 2, colors.accent);
         }
@@ -309,8 +314,9 @@ pub fn tab_bar(c: &mut Canvas, y: i32, bar_width: u32, tabs: &[TabLabel], first:
             c.rect(x0, y + 3, 1, ch.saturating_sub(6), colors.border);
         }
         c.hit((x0, y, px, ch), Hit::Tab(i));
-        c.hit((x0 + (i32::from(w) - 3) * cw as i32, y, 3 * cw, ch), Hit::TabClose(i));
-        ranges.push((i, (x0, x0 + px as i32)));
+        let close = x0 + (i32::from(w) - 3) * cw as i32;
+        c.hit((close, y, (x1 - close) as u32, ch), Hit::TabClose(i));
+        ranges.push((i, (x0, x1)));
     }
     ranges
 }
@@ -741,9 +747,10 @@ mod tests {
 
     #[test]
     fn tabs_that_do_not_fit_scroll() {
-        // 40 cells hold 6 tabs of 6 cells; the bar shows them from the first.
-        assert_eq!(tab_slots(40, 10), (6, 6));
-        assert_eq!(tab_slots(40, 2), (2, 20));
+        // 40 cells hold 6 tabs of 6 cells or more; the bar shows them from
+        // the first.
+        assert_eq!(tab_slots(40, 10), 6);
+        assert_eq!(tab_slots(40, 2), 2);
         let mut c = Canvas::new((10, 20));
         let colors = Colors::new(&Config::default());
         let tabs: Vec<TabLabel> =

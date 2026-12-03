@@ -3101,7 +3101,7 @@ impl Window {
                     TabLabel { title: self.tab_title_in(&st, info), active: info.active, attention: attention.contains(&info.id) }
                 })
                 .collect();
-            let (shown, _) = ui::tab_slots((g.size.0 / c.cell.0.max(1)) as u16, tabs.len());
+            let shown = ui::tab_slots((g.size.0 / c.cell.0.max(1)) as u16, tabs.len());
             let active = st.session.windows().iter().position(|w| w.active).unwrap_or(0);
             let active_id = st.session.windows().get(active).map(|w| w.id);
             let (mut first, followed) = self.tab_scroll.get();
