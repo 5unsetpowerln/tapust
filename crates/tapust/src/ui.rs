@@ -745,6 +745,23 @@ mod tests {
         assert!(c.frame.rects.iter().any(|r| r.color == colors.accent && r.x == 200));
     }
 
+    // As GTK's tab bar with expanded tabs, the tabs take the whole bar
+    // however few they are: a split that leaves cells over spreads them, and
+    // the last tab reaches past the last whole cell.
+    #[test]
+    fn tabs_fill_the_bar_to_its_last_pixel() {
+        let colors = Colors::new(&Config::default());
+        let tab = |active| TabLabel { title: "t".into(), active, attention: false };
+        let mut c = Canvas::new((10, 20));
+        assert_eq!(tab_bar(&mut c, 0, 2005, &[tab(true)], 0, &colors), [(0, (0, 2005))]);
+        let mut c = Canvas::new((10, 20));
+        let ranges = tab_bar(&mut c, 0, 405, &[tab(false), tab(false), tab(true)], 0, &colors);
+        assert_eq!(ranges, [(0, (0, 130)), (1, (130, 260)), (2, (260, 405))]);
+        assert_eq!(c.hit_at(404.0, 5.0), Some(Hit::TabClose(2)));
+        assert!(c.frame.rects.iter().any(|r| r.color == colors.accent && (r.x, r.w) == (260, 145)));
+        assert!(c.frame.rects.iter().any(|r| r.color == colors.bg && (r.x, r.w) == (400, 5)));
+    }
+
     #[test]
     fn tabs_that_do_not_fit_scroll() {
         // 40 cells hold 6 tabs of 6 cells or more; the bar shows them from
