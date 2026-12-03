@@ -5,10 +5,10 @@ use term::{
     Width,
 };
 
-use crate::config::{Config, PaddingColor, TerminalColor};
+use crate::config::{Config, PaddingColor};
+use crate::scheme::TerminalColor;
 use render::frame::{BOLD, CLUSTER, CursorStyle, Extend, FrameCell, FrameCursor, Grid, ITALIC, STRIKE, TRANSLUCENT, WIDE};
 use crate::links::Link;
-use crate::theme;
 
 fn rgba(c: Rgb) -> [u8; 4] {
     [c.r, c.g, c.b, 0xff]
@@ -107,15 +107,19 @@ fn paint(
     }
 }
 
-/// A configured color for a cell drawn as (`fg`, `bg`): its own color,
-/// the cell's foreground or background, or `default` when unset.
-fn pick(color: Option<TerminalColor>, (fg, bg): ([u8; 4], [u8; 4]), default: [u8; 4]) -> [u8; 4] {
+/// A theme's color for a cell drawn as (`fg`, `bg`): its own color, or the
+/// cell's foreground or background.
+fn cell_color(color: TerminalColor, (fg, bg): ([u8; 4], [u8; 4])) -> [u8; 4] {
     match color {
-        None => default,
-        Some(TerminalColor::Rgb(c)) => rgba(c),
-        Some(TerminalColor::CellForeground) => fg,
-        Some(TerminalColor::CellBackground) => bg,
+        TerminalColor::Rgb(c) => rgba(c),
+        TerminalColor::CellForeground => fg,
+        TerminalColor::CellBackground => bg,
     }
+}
+
+/// A theme's color for a cell drawn as `cell`, or `default` when unset.
+fn pick(color: Option<TerminalColor>, cell: ([u8; 4], [u8; 4]), default: [u8; 4]) -> [u8; 4] {
+    color.map_or(default, |color| cell_color(color, cell))
 }
 
 /// ghostty's selection colors for a cell drawn as `cell`: the configured
@@ -123,7 +127,8 @@ fn pick(color: Option<TerminalColor>, (fg, bg): ([u8; 4], [u8; 4]), default: [u8
 /// foreground and background swapped.
 fn selected(config: &Config, palette: &Palette, cell: ([u8; 4], [u8; 4])) -> ([u8; 4], [u8; 4]) {
     let (fg, bg) = style_colors(&Style::DEFAULT, palette, false);
-    (pick(config.selection_foreground, cell, bg), pick(config.selection_background, cell, fg))
+    let s = &config.scheme;
+    (pick(s.selection_foreground, cell, bg), pick(s.selection_background, cell, fg))
 }
 
 /// Copies the terminal's dirty viewport rows (all of them when `full`) into
@@ -148,7 +153,6 @@ pub fn copy_pane(
     // of the cells' foreground still needs.
     let opacity_cells = config.background_opacity_cells;
     let blank = styled(&Style::DEFAULT, palette, reverse_video, opacity_cells);
-    let colors = |(fg, bg): (Rgb, Rgb)| (rgba(fg), rgba(bg));
     // Cells in a row mostly share their style: resolve it once per run.
     let mut run = (StyleId::DEFAULT, blank);
     for y in 0..grid.rows() {
@@ -179,8 +183,13 @@ pub fn copy_pane(
         // Ordered matches that do not overlap end in order too.
         let first = matches.partition_point(|m| m.end.line < line);
         for (i, m) in matches.iter().enumerate().skip(first).take_while(|(_, m)| m.start.line <= line) {
-            let pair = colors(if Some(i) == current { theme::SEARCH_CURRENT } else { theme::SEARCH_MATCH });
-            paint(out, m, line, cols, |_| pair);
+            let s = &config.scheme.search;
+            let (fg, bg) = if Some(i) == current {
+                (s.selected_foreground, s.selected_background)
+            } else {
+                (s.foreground, s.background)
+            };
+            paint(out, m, line, cols, |cell| (cell_color(fg, (cell.fg, cell.bg)), cell_color(bg, (cell.fg, cell.bg))));
         }
         if let Some(sel) = selection {
             paint(out, sel, line, cols, |cell| selected(config, palette, (cell.fg, cell.bg)));
@@ -328,7 +337,7 @@ pub fn copy_cursor(
     let style = if focused { CursorStyle::Block } else { CursorStyle::Hollow };
     let mut cursor = cursor_at(term, grid, x, y, style, config);
     let cell = Point { line: term.view_top() + u64::from(y), col: x };
-    let colored = term.palette().cursor.is_some() || config.cursor_color.is_some();
+    let colored = term.palette().cursor.is_some() || config.scheme.cursor.is_some();
     if !colored && term.selection().is_some_and(|s| s.contains(cell, term.cols())) {
         let palette = term.palette();
         let shown = style_colors(term.style(term.row(y)[x as usize].style()), palette, term.modes().reverse_video);
@@ -348,8 +357,8 @@ fn cursor_at(term: &Terminal, grid: usize, x: u16, y: u16, style: CursorStyle, c
         x,
         y,
         style,
-        color: palette.cursor.map(rgba).unwrap_or_else(|| pick(config.cursor_color, (fg, bg), fg)),
-        text_color: pick(config.cursor_text, (fg, bg), bg),
+        color: palette.cursor.map(rgba).unwrap_or_else(|| pick(config.scheme.cursor, (fg, bg), fg)),
+        text_color: pick(config.scheme.cursor_text, (fg, bg), bg),
         wide: cell.width() == Width::Wide,
     }
 }
@@ -371,8 +380,8 @@ mod tests {
         copy_pane(&mut plain, &mut t, true, &[], None, None, &Config::default());
         copy_pane(&mut grid, &mut t, true, &matches, Some(3), Some(&selection), &Config::default());
         let colors = |grid: &Grid, y: u16, x: usize| (grid.row(y)[x].fg, grid.row(y)[x].bg);
-        let pair = |(fg, bg): (Rgb, Rgb)| (rgba(fg), rgba(bg));
-        let (found, current) = (pair(theme::SEARCH_MATCH), pair(theme::SEARCH_CURRENT));
+        // ghostty's: black on golden yellow, the selected match on orange.
+        let (found, current) = (([0, 0, 0, 255], [0xff, 0xe0, 0x82, 255]), ([0, 0, 0, 255], [0xf2, 0xa5, 0x7e, 255]));
         let palette = t.palette();
         assert_eq!(colors(&grid, 0, 0), found);
         assert_eq!(colors(&grid, 0, 3), colors(&plain, 0, 3));
@@ -452,13 +461,11 @@ mod tests {
         t.feed(b"\x1b[31;44ma\x1b[7mb\x1b[0m");
         let top = t.view_top();
         let selection = Selection { start: Point { line: top, col: 0 }, end: Point { line: top, col: 2 }, rect: false };
-        let config = Config {
-            selection_foreground: Some(TerminalColor::CellBackground),
-            selection_background: Some(TerminalColor::Rgb(Rgb { r: 1, g: 2, b: 3 })),
-            cursor_color: Some(TerminalColor::CellBackground),
-            cursor_text: Some(TerminalColor::CellForeground),
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.scheme.selection_foreground = Some(TerminalColor::CellBackground);
+        config.scheme.selection_background = Some(TerminalColor::Rgb(Rgb { r: 1, g: 2, b: 3 }));
+        config.scheme.cursor = Some(TerminalColor::CellBackground);
+        config.scheme.cursor_text = Some(TerminalColor::CellForeground);
         let mut grid = new_grid();
         copy_pane(&mut grid, &mut t, true, &[], None, Some(&selection), &config);
         let p = t.palette().clone();

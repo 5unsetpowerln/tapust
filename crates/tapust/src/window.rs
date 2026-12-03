@@ -3080,7 +3080,7 @@ impl Window {
         let mut c = Canvas::new(self.app.ui_cell(g.scale));
         for d in &g.dividers {
             let (x, y, w, h) = d.rect;
-            c.under.rects.push(render::frame::Rect { x, y, w, h, color: colors.border });
+            c.under.rects.push(render::frame::Rect { x, y, w, h, color: colors.divider });
         }
         let st = self.state.borrow();
         for (pane, rect) in &g.panes {

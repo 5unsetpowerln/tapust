@@ -3,29 +3,22 @@
 //! lines and `#` comments, with ghostty's names and values for the options
 //! ghostty has and tapust's for the tmux ones. A line that cannot be applied
 //! is a diagnostic at its place and leaves its option as it was; the other
-//! lines still apply. A `theme` is read first, the user's lines over it.
+//! lines still apply. The colors are not set here: they come from the theme
+//! file that `theme` names (see scheme).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use mux::{CopyAction, Key, ModeKeys};
-use term::{CursorShape, Palette, Rgb};
+use term::{CursorShape, Palette};
 
 use crate::bindings::{Keybinds, MAX_POINTS, MIN_POINTS};
+use crate::scheme::{self, EXTENSIONS, Scheme};
 use crate::{theme, themes};
-
-/// ghostty's TerminalColor: a color, or the colors of the cell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TerminalColor {
-    Rgb(Rgb),
-    CellForeground,
-    CellBackground,
-}
 
 /// ghostty's Command: a command line for `/bin/sh -c`, or with `direct:`
 /// words run as they are.
@@ -135,25 +128,16 @@ pub struct Config {
     /// `font-family`: one family, as tapust has no fallback families.
     pub font_family: Option<String>,
     pub font_size: f32,
-    pub background: Rgb,
-    pub foreground: Rgb,
-    pub palette: [Rgb; 256],
-    pub cursor_color: Option<TerminalColor>,
-    pub cursor_text: Option<TerminalColor>,
+    /// The colors, from the theme file `theme` names.
+    pub scheme: Scheme,
     pub cursor_style: CursorShape,
     pub cursor_style_blink: Option<bool>,
-    pub selection_foreground: Option<TerminalColor>,
-    pub selection_background: Option<TerminalColor>,
-    /// The theme the colors above were read over, if any.
+    /// The theme file the colors are read from, if any.
     pub theme: Option<Theme>,
     pub window_theme: WindowTheme,
     pub background_opacity: f64,
     pub background_opacity_cells: bool,
     pub unfocused_split_opacity: f64,
-    /// Unset, the background.
-    pub unfocused_split_fill: Option<Rgb>,
-    /// Unset, a shade between the background and the foreground.
-    pub split_divider_color: Option<Rgb>,
     pub window_show_tab_bar: ShowTabBar,
     pub window_decoration: Decoration,
     pub window_subtitle: Subtitle,
@@ -198,22 +182,14 @@ impl Default for Config {
         Config {
             font_family: None,
             font_size: theme::FONT_POINTS,
-            background: theme::BACKGROUND,
-            foreground: theme::FOREGROUND,
-            palette: theme::palette(),
-            cursor_color: None,
-            cursor_text: None,
+            scheme: Scheme::default(),
             cursor_style: CursorShape::Block,
             cursor_style_blink: None,
-            selection_foreground: None,
-            selection_background: None,
             theme: None,
             window_theme: WindowTheme::Auto,
             background_opacity: 1.0,
             background_opacity_cells: false,
             unfocused_split_opacity: 0.7,
-            unfocused_split_fill: None,
-            split_divider_color: None,
             window_show_tab_bar: ShowTabBar::Auto,
             window_decoration: Decoration::Auto,
             window_subtitle: Subtitle::False,
@@ -247,11 +223,12 @@ impl Config {
     /// The terminal's configured colors; a cursor color of the cell's own
     /// colors is drawn, not a color of the terminal.
     pub fn term_palette(&self) -> Palette {
-        let cursor = match self.cursor_color {
-            Some(TerminalColor::Rgb(c)) => Some(c),
+        let s = &self.scheme;
+        let cursor = match s.cursor {
+            Some(scheme::TerminalColor::Rgb(c)) => Some(c),
             _ => None,
         };
-        Palette { indexed: self.palette, foreground: self.foreground, background: self.background, cursor }
+        Palette { indexed: s.palette, foreground: s.foreground, background: s.background, cursor }
     }
 }
 
@@ -260,6 +237,8 @@ impl Config {
 pub struct Diagnostic {
     /// The file and the line in it.
     pub location: Option<(PathBuf, usize)>,
+    /// The column at the location, which a theme file's errors know.
+    pub column: Option<usize>,
     pub key: String,
     pub message: String,
 }
@@ -269,6 +248,9 @@ impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some((path, line)) = &self.location {
             write!(f, "{}:{line}:", path.display())?;
+            if let Some(column) = self.column {
+                write!(f, "{column}:")?;
+            }
         }
         if !self.key.is_empty() {
             write!(f, "{}: ", self.key)?;
@@ -306,8 +288,8 @@ pub fn home() -> Option<PathBuf> {
 }
 
 /// Reads the configuration file, which may be missing, and the files its
-/// `config-file` lines name, over the theme they name (its dark one when
-/// `dark`); `font_exists` tells the font families there are.
+/// `config-file` lines name, and the colors of the theme they name (its
+/// dark one when `dark`); `font_exists` tells the font families there are.
 pub fn load(font_exists: &dyn Fn(&str) -> bool, dark: bool) -> (Config, Vec<Diagnostic>) {
     let mut loader = Loader::new(font_exists);
     match path() {
@@ -330,14 +312,6 @@ enum Error {
     Message(String),
 }
 
-/// A line that applied, to apply again over a theme (ghostty's replay step).
-struct Step {
-    key: String,
-    value: Option<String>,
-    dir: PathBuf,
-    location: (PathBuf, usize),
-}
-
 struct Loader<'a> {
     config: Config,
     diagnostics: Vec<Diagnostic>,
@@ -346,9 +320,8 @@ struct Loader<'a> {
     includes: Vec<(PathBuf, bool)>,
     next_include: usize,
     font_exists: &'a dyn Fn(&str) -> bool,
-    steps: Vec<Step>,
-    /// The theme file is being read: it cannot name another theme or file.
-    in_theme: bool,
+    /// Where the `theme` line that took effect is.
+    theme_location: Option<(PathBuf, usize)>,
 }
 
 impl Loader<'_> {
@@ -360,42 +333,37 @@ impl Loader<'_> {
             includes: Vec::new(),
             next_include: 0,
             font_exists,
-            steps: Vec::new(),
-            in_theme: false,
+            theme_location: None,
         }
     }
 
-    /// ghostty's loadTheme: the configuration starts over from the theme's
-    /// file, found by name in `themes` and then among the bundled themes,
-    /// and the lines read so far apply again over it, so that they win
-    /// wherever they are.
+    /// Reads the colors from the theme file `theme` names (its dark one
+    /// when `dark`), found by name in `themes` and then among the bundled
+    /// themes.
     fn load_theme(&mut self, themes: &Path, dark: bool) {
         let Some(theme) = self.config.theme.clone() else { return };
         let name = if dark { &theme.dark } else { &theme.light };
-        let (path, text) = match find_theme(name, themes) {
-            Ok(found) => found,
+        match find_theme(name, themes) {
+            Ok((path, extension, text)) => match scheme::parse(extension, &text) {
+                Ok(scheme) => self.config.scheme = scheme,
+                Err(failure) => self.diagnostics.push(Diagnostic {
+                    location: Some((path, failure.at.map_or(1, |(line, _)| line))),
+                    column: failure.at.map(|(_, column)| column),
+                    key: String::new(),
+                    message: failure.message,
+                }),
+            },
             Err(messages) => {
-                // The last theme line is the one that took effect.
-                let location = self.steps.iter().rev().find(|s| s.key == "theme").map(|s| s.location.clone());
                 for message in messages {
-                    self.diagnostics.push(Diagnostic { location: location.clone(), key: "theme".to_owned(), message });
+                    let location = self.theme_location.clone();
+                    self.diagnostics.push(Diagnostic { location, column: None, key: "theme".to_owned(), message });
                 }
-                return;
             }
-        };
-        let steps = std::mem::take(&mut self.steps);
-        self.config = Config::default();
-        self.in_theme = true;
-        self.text(&path, &text);
-        self.in_theme = false;
-        for step in &steps {
-            self.apply(&step.key, step.value.as_deref(), &step.dir, step.location.clone());
         }
-        self.steps = steps;
     }
 
     fn error(&mut self, message: String) {
-        self.diagnostics.push(Diagnostic { location: None, key: String::new(), message });
+        self.diagnostics.push(Diagnostic { location: None, column: None, key: String::new(), message });
     }
 
     /// The file at `path`, if there is one, then the files `config-file`
@@ -434,7 +402,7 @@ impl Loader<'_> {
             let location = Some((path.to_owned(), n + 1));
             let Ok(line) = std::str::from_utf8(raw) else {
                 let message = "the line is not valid UTF-8".to_owned();
-                self.diagnostics.push(Diagnostic { location, key: String::new(), message });
+                self.diagnostics.push(Diagnostic { location, column: None, key: String::new(), message });
                 continue;
             };
             let line = line.trim_matches([' ', '\t', '\r']);
@@ -447,9 +415,8 @@ impl Loader<'_> {
             };
             let dir = path.parent().unwrap_or(Path::new("/"));
             let location = (path.to_owned(), n + 1);
-            if self.apply(key, value, dir, location.clone()) && !self.in_theme && key != "config-file" {
-                let value = value.map(str::to_owned);
-                self.steps.push(Step { key: key.to_owned(), value, dir: dir.to_owned(), location });
+            if self.apply(key, value, dir, location.clone()) && key == "theme" {
+                self.theme_location = Some(location);
             }
         }
     }
@@ -465,17 +432,13 @@ impl Loader<'_> {
             Error::Hint(hint) => format!("invalid value \"{}\", {hint}", value.unwrap_or_default()),
             Error::Message(message) => message,
         };
-        self.diagnostics.push(Diagnostic { location: Some(location), key: key.to_owned(), message });
+        self.diagnostics.push(Diagnostic { location: Some(location), column: None, key: key.to_owned(), message });
         false
     }
 
     /// Applies one line; an empty value resets the option to its default
     /// (ghostty's parseIntoField), and a key alone sets a boolean.
     fn set(&mut self, key: &str, value: Option<&str>, dir: &Path) -> Result<(), Error> {
-        // ghostty ignores these in a theme without a word.
-        if self.in_theme && matches!(key, "theme" | "config-file") {
-            return Err(Error::Message(format!("a theme file cannot set {key}")));
-        }
         let default = Config::default();
         let c = &mut self.config;
         match key {
@@ -492,19 +455,10 @@ impl Loader<'_> {
                 family => c.font_family = Some(family.to_owned()),
             },
             "font-size" => c.font_size = or_default(value, default.font_size, font_size)?,
-            "background" => c.background = or_default(value, default.background, color)?,
-            "foreground" => c.foreground = or_default(value, default.foreground, color)?,
-            "palette" => match required(value)? {
-                "" => c.palette = default.palette,
-                entry => {
-                    let (index, rgb) = palette_entry(entry)?;
-                    c.palette[index] = rgb;
-                }
-            },
-            "cursor-color" => c.cursor_color = optional(value, terminal_color)?,
-            "cursor-text" => c.cursor_text = optional(value, terminal_color)?,
-            "selection-foreground" => c.selection_foreground = optional(value, terminal_color)?,
-            "selection-background" => c.selection_background = optional(value, terminal_color)?,
+            "background" | "foreground" | "palette" | "cursor-color" | "cursor-text" | "selection-foreground"
+            | "selection-background" | "unfocused-split-fill" | "split-divider-color" => {
+                return Err(Error::Message("colors are set in the theme file that theme names".to_owned()));
+            }
             "cursor-style" => c.cursor_style = or_default(value, default.cursor_style, |v| one_of(v, CURSOR_STYLES))?,
             "cursor-style-blink" => {
                 c.cursor_style_blink = match value {
@@ -561,8 +515,6 @@ impl Loader<'_> {
                 let parse = |v: &str| fraction(v, 0.15);
                 c.unfocused_split_opacity = or_default(value, default.unfocused_split_opacity, parse)?
             }
-            "unfocused-split-fill" => c.unfocused_split_fill = optional(value, color)?,
-            "split-divider-color" => c.split_divider_color = optional(value, color)?,
             "window-show-tab-bar" => {
                 c.window_show_tab_bar = or_default(value, default.window_show_tab_bar, |v| one_of(v, SHOW_TAB_BAR))?
             }
@@ -653,10 +605,12 @@ fn theme(value: &str) -> Result<Theme, Error> {
     }
 }
 
-/// ghostty's theme.open: an absolute path, or a name looked up in the
-/// user's `themes` directory, then among the bundled themes. Returns the
-/// file's path (shown in its errors) and contents, or why there is none.
-fn find_theme(name: &str, themes: &Path) -> Result<(PathBuf, Vec<u8>), Vec<String>> {
+/// ghostty's theme.open with tapust's theme files: an absolute path, or a
+/// name looked up in the user's `themes` directory with each extension of
+/// theme files (or as it is, when it has one), then among the bundled
+/// themes. Returns the file's path (shown in its errors), extension and
+/// contents, or why there is none.
+fn find_theme(name: &str, themes: &Path) -> Result<(PathBuf, &'static str, Vec<u8>), Vec<String>> {
     let failed = |path: &Path, err| Some(format!("failed to load theme from \"{}\": {err}", path.display()));
     let read = |path: &Path| match std::fs::metadata(path) {
         Ok(meta) if !meta.is_file() => {
@@ -666,10 +620,18 @@ fn find_theme(name: &str, themes: &Path) -> Result<(PathBuf, Vec<u8>), Vec<Strin
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(None),
         Err(err) => Err(failed(path, err)),
     };
+    let extension = |path: &Path| {
+        let extension = path.extension()?.to_str()?;
+        EXTENSIONS.into_iter().find(|&e| e == extension)
+    };
+    let extensions = format!(".{}", EXTENSIONS.join(", ."));
     if Path::new(name).is_absolute() {
         let path = PathBuf::from(name);
+        let Some(extension) = extension(&path) else {
+            return Err(vec![format!("theme \"{name}\" is not a theme file, which ends in {extensions}")]);
+        };
         return match read(&path) {
-            Ok(text) => Ok((path, text)),
+            Ok(text) => Ok((path, extension, text)),
             Err(Some(message)) => Err(vec![message]),
             Err(None) => Err(vec![format!("failed to load theme from the path \"{name}\"")]),
         };
@@ -677,16 +639,21 @@ fn find_theme(name: &str, themes: &Path) -> Result<(PathBuf, Vec<u8>), Vec<Strin
     if name.contains('/') {
         return Err(vec![format!("theme \"{name}\" cannot include path separators unless it is an absolute path")]);
     }
-    let user = themes.join(name);
-    match read(&user) {
-        Ok(text) => return Ok((user, text)),
-        Err(Some(message)) => return Err(vec![message]),
-        Err(None) => {}
+    let files: Vec<(PathBuf, &str)> = match extension(Path::new(name)) {
+        Some(extension) => vec![(themes.join(name), extension)],
+        None => EXTENSIONS.into_iter().map(|e| (themes.join(format!("{name}.{e}")), e)).collect(),
+    };
+    for (path, extension) in files {
+        match read(&path) {
+            Ok(text) => return Ok((path, extension, text)),
+            Err(Some(message)) => return Err(vec![message]),
+            Err(None) => {}
+        }
     }
     match themes::bundled(name) {
-        Some(text) => Ok((Path::new(BUNDLED).join(name), text)),
+        Some(text) => Ok((Path::new(BUNDLED).join(format!("{name}.toml")), "toml", text)),
         None => Err(vec![
-            format!("theme \"{name}\" not found, tried path \"{}\"", user.display()),
+            format!("theme \"{name}\" not found in \"{}\" as a file ending in {extensions}", themes.display()),
             format!("theme \"{name}\" not found among the themes bundled with tapust"),
         ]),
     }
@@ -923,25 +890,6 @@ fn font_size(value: &str) -> Result<f32, Error> {
     Ok(points)
 }
 
-fn color(value: &str) -> Result<Rgb, Error> {
-    parse_rgb(value).ok_or(Error::Invalid)
-}
-
-fn terminal_color(value: &str) -> Result<TerminalColor, Error> {
-    Ok(match value {
-        "cell-foreground" => TerminalColor::CellForeground,
-        "cell-background" => TerminalColor::CellBackground,
-        _ => TerminalColor::Rgb(color(value)?),
-    })
-}
-
-/// ghostty's parsePaletteEntry: `N=COLOR`.
-fn palette_entry(entry: &str) -> Result<(usize, Rgb), Error> {
-    let (index, rgb) = entry.split_once('=').ok_or(Error::Invalid)?;
-    let index = integer(index.trim_matches([' ', '\t'])).filter(|&i| i < 256).ok_or(Error::Invalid)?;
-    Ok((index as usize, color(rgb)?))
-}
-
 /// ghostty's Command.parseCLI.
 fn command(value: &str) -> Result<Command, Error> {
     let value = value.trim_matches(' ');
@@ -985,79 +933,11 @@ fn expand_home(path: &str) -> Result<PathBuf, Error> {
     }
 }
 
-/// ghostty's RGB.parse: `#rgb`, `#rrggbb`, `#rrrgggbbb`, `#rrrrggggbbbb`,
-/// an X11 color name, `rgb` or `rrggbb`, `rgb:r/g/b` (1 to 4 hex digits
-/// each) or `rgbi:r/g/b` (intensities from 0 to 1).
-pub fn parse_rgb(value: &str) -> Option<Rgb> {
-    let input = value.trim_matches([' ', '\t']);
-    if input.is_empty() {
-        return None;
-    }
-    if let Some(hex) = input.strip_prefix('#') {
-        return matches!(hex.len(), 3 | 6 | 9 | 12).then(|| hex_triplet(hex)).flatten();
-    }
-    if let Some(rgb) = x11_color(input) {
-        return Some(rgb);
-    }
-    if matches!(input.len(), 3 | 6) {
-        return hex_triplet(input);
-    }
-    let (intensity, parts) = match (input.strip_prefix("rgbi:"), input.strip_prefix("rgb:")) {
-        (Some(parts), _) => (true, parts),
-        (_, Some(parts)) => (false, parts),
-        _ => return None,
-    };
-    let mut parts = parts.splitn(3, '/');
-    let mut component = || {
-        let part = parts.next()?;
-        if intensity { from_intensity(part) } else { from_hex(part) }
-    };
-    Some(Rgb { r: component()?, g: component()?, b: component()? })
-}
-
-/// Three equally long groups of hex digits.
-fn hex_triplet(hex: &str) -> Option<Rgb> {
-    if !hex.is_ascii() {
-        return None;
-    }
-    let n = hex.len() / 3;
-    Some(Rgb { r: from_hex(&hex[..n])?, g: from_hex(&hex[n..2 * n])?, b: from_hex(&hex[2 * n..])? })
-}
-
-/// ghostty's RGB.fromHex: 1 to 4 hex digits scaled to 8 bits.
-fn from_hex(digits: &str) -> Option<u8> {
-    if digits.is_empty() || digits.len() > 4 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let value = u32::from_str_radix(digits, 16).ok()?;
-    let max = (1u32 << (4 * digits.len())) - 1;
-    Some((value * 255 / max) as u8)
-}
-
-fn from_intensity(value: &str) -> Option<u8> {
-    let v: f64 = value.parse().ok()?;
-    (0.0..=1.0).contains(&v).then_some((v * 255.0) as u8)
-}
-
-/// X11's rgb.txt (MIT/X11 license, as ghostty ships it), by name in any case.
-fn x11_color(name: &str) -> Option<Rgb> {
-    static COLORS: OnceLock<HashMap<String, Rgb>> = OnceLock::new();
-    let colors = COLORS.get_or_init(|| {
-        let mut colors = HashMap::new();
-        for line in include_str!("rgb.txt").lines().filter(|l| l.len() > 12) {
-            let level = |at: usize| line[at..at + 3].trim().parse().expect("an rgb.txt level");
-            let rgb = Rgb { r: level(0), g: level(4), b: level(8) };
-            colors.entry(line[12..].trim().to_ascii_lowercase()).or_insert(rgb);
-        }
-        colors
-    });
-    colors.get(&name.to_ascii_lowercase()).copied()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bindings::tests::{ch, press};
+    use term::Rgb;
     use crate::bindings::{Binding, FontSize};
     use winit::keyboard::ModifiersState as M;
 
@@ -1097,8 +977,8 @@ mod tests {
         assert_eq!(ok("\n# only a comment\n\n"), Config::default());
         let c = Config::default();
         assert_eq!((c.font_family(), c.font_size), ("JetBrains Mono", 12.0));
-        assert_eq!((c.background, c.foreground), (rgb(0x282c34), rgb(0xffffff)));
-        assert_eq!(c.palette[1], rgb(0xcc6666));
+        assert_eq!((c.scheme.background, c.scheme.foreground), (rgb(0x282c34), rgb(0xffffff)));
+        assert_eq!(c.scheme.palette[1], rgb(0xcc6666));
         assert_eq!(c.tmux_prefix, Some(mux::DEFAULT_PREFIX));
         assert_eq!(c.term_palette().cursor, None);
     }
@@ -1109,89 +989,47 @@ mod tests {
             "\u{feff}# a comment\n",
             "\n",
             "  font-size=14  \r\n",
-            "\tbackground =  \"#102030\"\n",
+            "\tunfocused-split-opacity =  \"0.4\"\n",
             "   # an indented comment\n",
             "font-family = \"Fira Code\"\n",
             "cursor-style-blink\n",
         ));
         assert_eq!(c.font_size, 14.0);
-        assert_eq!(c.background, rgb(0x102030));
+        assert_eq!(c.unfocused_split_opacity, 0.4);
         assert_eq!(c.font_family.as_deref(), Some("Fira Code"));
         assert_eq!(c.cursor_style_blink, Some(true));
         // Only a value between quotes loses them.
-        assert_eq!(errors("foreground = \"#fff"), ["/c/config:1:foreground: invalid value \"\"#fff\""]);
+        assert_eq!(errors("scrollback-lines = \"5"), ["/c/config:1:scrollback-lines: invalid value \"\"5\""]);
     }
 
     #[test]
     fn errors_name_their_line_and_the_rest_applies() {
         let (c, d) = parse_bytes(
-            b"font-size = 16\nfoo = bar\nbackground = nope\ncursor-style = beam\nforeground\n\
-              background = #fff\ntmux-prefix = X-a\nfont-size\nkeybind = ctrl+a=new_tab\n\xff = 1\n",
+            b"font-size = 16\nfoo = bar\nscrollback-lines = nope\ncursor-style = beam\nscrollback-lines\n\
+              scrollback-lines = 500\ntmux-prefix = X-a\nfont-size\nkeybind = ctrl+a=new_tab\n\xff = 1\n",
         );
         assert_eq!(
             d,
             [
                 "/c/config:2:foo: unknown field",
-                "/c/config:3:background: invalid value \"nope\"",
+                "/c/config:3:scrollback-lines: invalid value \"nope\"",
                 "/c/config:4:cursor-style: invalid value \"beam\", valid values are: block, bar, underline, block_hollow",
-                "/c/config:5:foreground: value required",
+                "/c/config:5:scrollback-lines: value required",
                 "/c/config:7:tmux-prefix: bad key: X-a",
                 "/c/config:8:font-size: value required",
                 "/c/config:9:keybind: invalid value \"ctrl+a=new_tab\"",
                 "/c/config:10: the line is not valid UTF-8",
             ]
         );
-        assert_eq!((c.font_size, c.background), (16.0, rgb(0xffffff)));
-        assert_eq!(c.foreground, Config::default().foreground);
+        assert_eq!((c.font_size, c.scrollback_lines), (16.0, 500));
     }
 
     #[test]
     fn an_empty_value_resets_the_option() {
         let c = ok(
-            "font-size = 20\nfont-size =\nbackground = #000\nbackground = \"\"\ncursor-style = bar\ncursor-style =",
+            "font-size = 20\nfont-size =\nscrollback-lines = 5\nscrollback-lines = \"\"\ncursor-style = bar\ncursor-style =",
         );
         assert_eq!(c, Config::default());
-    }
-
-    #[test]
-    fn colors_read_as_ghosttys_rgb_parse() {
-        for (text, v) in [
-            ("#102030", 0x102030),
-            ("102030", 0x102030),
-            ("#fff", 0xffffff),
-            ("#345", 0x334455),
-            ("abc", 0xaabbcc),
-            ("#123456789", 0x124578),
-            ("#1234abcdef01", 0x12abee),
-            ("rgb:f/80/abc", 0xff80ab),
-            ("rgbi:1/0.5/0", 0xff7f00),
-            ("black", 0),
-            ("Ghost White", 0xf8f8ff),
-            ("  red\t", 0xff0000),
-            ("DarkSlateGray", 0x2f4f4f),
-        ] {
-            assert_eq!(parse_rgb(text), Some(rgb(v)), "{text:?}");
-        }
-        let bad = ["", "#12", "#ggg", "12345", "rgb:1/2", "rgbi:2/0/0", "notacolor", "rgb:12345/0/0", "#\u{e9}\u{e9}"];
-        for bad in bad {
-            assert_eq!(parse_rgb(bad), None, "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn palette_entries_repeat_and_reset() {
-        let c = ok(
-            "palette = 0=#010203\npalette = 0x0f = red\npalette=  255 =#fff\npalette = 0b11=black\npalette = 1_0=#0a0a0a",
-        );
-        assert_eq!((c.palette[0], c.palette[15], c.palette[255]), (rgb(0x010203), rgb(0xff0000), rgb(0xffffff)));
-        assert_eq!((c.palette[3], c.palette[10]), (rgb(0), rgb(0x0a0a0a)));
-        assert_eq!(c.palette[1], theme::palette()[1]);
-        let c = ok("palette = 1=#000\npalette =\npalette = 2=#fff");
-        assert_eq!((c.palette[1], c.palette[2]), (theme::palette()[1], rgb(0xffffff)));
-        let invalid = |entry: &str| format!("/c/config:1:palette: invalid value \"{entry}\"");
-        for entry in ["256=#fff", "x=#fff", "1", "1=nope", "-1=#fff", "_1=#fff"] {
-            assert_eq!(errors(&format!("palette = {entry}")), [invalid(entry)]);
-        }
     }
 
     #[test]
@@ -1225,21 +1063,6 @@ mod tests {
             };
             assert_eq!(errors(&format!("font-size = {size}")), [message]);
         }
-    }
-
-    #[test]
-    fn cursor_and_selection_colors() {
-        let c = ok("cursor-color = cell-foreground\ncursor-text = #123\nselection-foreground = cell-background\n\
-                    selection-background = navy");
-        assert_eq!(c.cursor_color, Some(TerminalColor::CellForeground));
-        assert_eq!(c.cursor_text, Some(TerminalColor::Rgb(rgb(0x112233))));
-        assert_eq!(c.selection_foreground, Some(TerminalColor::CellBackground));
-        assert_eq!(c.selection_background, Some(TerminalColor::Rgb(rgb(0x000080))));
-        assert_eq!(c.term_palette().cursor, None);
-        let c = ok("cursor-color = #fff");
-        assert_eq!(c.term_palette().cursor, Some(rgb(0xffffff)));
-        assert_eq!(ok("cursor-color = #fff\ncursor-color =").cursor_color, None);
-        assert_eq!(errors("cursor-text = cell-text"), ["/c/config:1:cursor-text: invalid value \"cell-text\""]);
     }
 
     #[test]
@@ -1391,13 +1214,13 @@ mod tests {
         let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
         write(
             "config",
-            "config-file = sub/a\nfont-size = 14\nconfig-file = ?missing\nconfig-file = gone\nbackground = #111\n",
+            "config-file = sub/a\nfont-size = 14\nconfig-file = ?missing\nconfig-file = gone\nscrollback-lines = 111\n",
         );
         write("sub/a", "font-size = 15\nconfig-file = \"./b\"\nconfig-file = ../config\nconfig-file = ?\n");
-        write("sub/b", "background = #222\nbogus\n");
+        write("sub/b", "scrollback-lines = 222\nbogus\n");
         let mut loader = Loader::new(&fonts);
         loader.load(&dir.join("config"));
-        assert_eq!((loader.config.font_size, loader.config.background), (15.0, rgb(0x222222)));
+        assert_eq!((loader.config.font_size, loader.config.scrollback_lines), (15.0, 222));
         let shown: Vec<String> = loader.diagnostics.iter().map(ToString::to_string).collect();
         let dir = std::fs::canonicalize(dir).unwrap();
         let dir = dir.display();
@@ -1471,18 +1294,16 @@ mod tests {
     #[test]
     fn window_colors_and_opacity() {
         let c = ok("window-theme = ghostty\nbackground-opacity = 0.8\nbackground-opacity-cells\n\
-                    unfocused-split-opacity = 0.4\nunfocused-split-fill = #102030\nsplit-divider-color = red");
+                    unfocused-split-opacity = 0.4");
         assert_eq!((c.window_theme, c.background_opacity), (WindowTheme::Ghostty, 0.8));
         assert!(c.background_opacity_cells);
-        assert_eq!((c.unfocused_split_opacity, c.unfocused_split_fill), (0.4, Some(rgb(0x102030))));
-        assert_eq!(c.split_divider_color, Some(rgb(0xff0000)));
+        assert_eq!(c.unfocused_split_opacity, 0.4);
         let themes = [("auto", WindowTheme::Auto), ("light", WindowTheme::Light), ("dark", WindowTheme::Dark)];
         for (text, theme) in themes {
             assert_eq!(ok(&format!("window-theme = {text}")).window_theme, theme);
         }
         assert_eq!(ok("background-opacity = 0\nunfocused-split-opacity = 1").background_opacity, 0.0);
         assert_eq!(ok("background-opacity = 0.5\nbackground-opacity =").background_opacity, 1.0);
-        assert_eq!(ok("split-divider-color = red\nsplit-divider-color =").split_divider_color, None);
         assert_eq!(
             errors("background-opacity = 1.5\nunfocused-split-opacity = 0.1\nbackground-opacity = NaN\nwindow-theme=X"),
             [
@@ -1570,44 +1391,51 @@ mod tests {
     }
 
     #[test]
-    fn a_bundled_theme_sets_its_colors_and_the_configuration_wins() {
+    fn a_bundled_theme_sets_its_colors() {
         let dir = test_dir("test-theme-bundled");
-        // Lines before and after the theme line both override it.
-        write(&dir, "config", "background = #123456\ntheme = Tomorrow Night\npalette = 1=#010101\ncursor-color =\n");
-        let (c, d) = load_dir(&dir, false);
-        assert!(d.is_empty(), "{d:?}");
-        assert_eq!((c.background, c.foreground), (rgb(0x123456), rgb(0xc5c8c6)));
-        assert_eq!((c.palette[0], c.palette[1], c.palette[8]), (rgb(0), rgb(0x010101), rgb(0x4c4c4c)));
-        assert_eq!(c.palette[16], theme::palette()[16]);
-        assert_eq!(c.cursor_color, None);
-        assert_eq!(c.selection_background, Some(TerminalColor::Rgb(rgb(0x373b41))));
-        // An empty palette line resets the theme's palette too, as in ghostty.
-        write(&dir, "config", "theme = Tomorrow Night\npalette =\n");
-        assert_eq!(load_dir(&dir, false).0.palette, theme::palette());
-    }
-
-    #[test]
-    fn the_users_themes_come_before_the_bundled_ones() {
-        let dir = test_dir("test-theme-user");
-        write(&dir, "themes/Tomorrow Night", "background = #000001\n");
         write(&dir, "config", "theme = Tomorrow Night\n");
         let (c, d) = load_dir(&dir, false);
         assert!(d.is_empty(), "{d:?}");
-        assert_eq!((c.background, c.foreground), (rgb(0x000001), Config::default().foreground));
-        write(&dir, "elsewhere", "background = #000002\n");
-        write(&dir, "config", &format!("theme = {}/elsewhere\n", dir.display()));
-        assert_eq!(load_dir(&dir, false).0.background, rgb(0x000002));
+        let s = &c.scheme;
+        assert_eq!((s.background, s.foreground), (rgb(0x1d1f21), rgb(0xc5c8c6)));
+        assert_eq!((s.palette[0], s.palette[8]), (rgb(0), rgb(0x4c4c4c)));
+        assert_eq!(s.palette[16], theme::palette()[16]);
+        assert_eq!(s.selection_background, Some(scheme::TerminalColor::Rgb(rgb(0x373b41))));
+        // What it leaves out is tapust's.
+        assert_eq!((s.search, s.ui), (Scheme::default().search, Scheme::default().ui));
+    }
+
+    // A name is looked for with each extension in turn, or as it is with
+    // one, among the user's themes and then the bundled ones.
+    #[test]
+    fn the_users_themes_come_before_the_bundled_ones() {
+        let dir = test_dir("test-theme-user");
+        let background = |dir: &Path, config: &str| {
+            write(dir, "config", config);
+            let (c, d) = load_dir(dir, false);
+            assert!(d.is_empty(), "{d:?}");
+            c.scheme.background
+        };
+        write(&dir, "themes/Tomorrow Night.yml", "background: \"#000001\"\n");
+        assert_eq!(background(&dir, "theme = Tomorrow Night\n"), rgb(0x000001));
+        write(&dir, "themes/Tomorrow Night.yaml", "background: \"#000002\"\n");
+        assert_eq!(background(&dir, "theme = Tomorrow Night\n"), rgb(0x000002));
+        write(&dir, "themes/Tomorrow Night.toml", "background = \"#000003\"\n");
+        assert_eq!(background(&dir, "theme = Tomorrow Night\n"), rgb(0x000003));
+        assert_eq!(background(&dir, "theme = Tomorrow Night.yml\n"), rgb(0x000001));
+        write(&dir, "elsewhere.json", "{\"background\": \"#000004\"}");
+        assert_eq!(background(&dir, &format!("theme = {}/elsewhere.json\n", dir.display())), rgb(0x000004));
     }
 
     #[test]
     fn a_theme_pair_takes_the_desktops_side() {
         let dir = test_dir("test-theme-pair");
-        write(&dir, "themes/Mine", "background = #000003\n");
+        write(&dir, "themes/Mine.jsonc", "{\n  // mine\n  \"background\": \"#000003\",\n}\n");
         write(&dir, "config", "theme = light:Mine,dark:Tomorrow Night\n");
-        assert_eq!(load_dir(&dir, false).0.background, rgb(0x000003));
+        assert_eq!(load_dir(&dir, false).0.scheme.background, rgb(0x000003));
         let (c, d) = load_dir(&dir, true);
         assert!(d.is_empty(), "{d:?}");
-        assert_eq!(c.background, rgb(0x1d1f21));
+        assert_eq!(c.scheme.background, rgb(0x1d1f21));
         assert!(c.theme.unwrap().conditional());
     }
 
@@ -1621,30 +1449,26 @@ mod tests {
         assert_eq!(
             d,
             [
-                format!("{at}, tried path \"{}/Missing\"", themes.display()),
+                format!("{at} in \"{}\" as a file ending in .toml, .yaml, .yml, .json, .jsonc", themes.display()),
                 format!("{at} among the themes bundled with tapust"),
             ]
         );
-        assert_eq!((c.font_size, c.background), (13.0, Config::default().background));
+        assert_eq!((c.font_size, c.scheme), (13.0, Scheme::default()));
         write(&dir, "config", "theme = sub/Nope\n");
         let separator = "theme: theme \"sub/Nope\" cannot include path separators unless it is an absolute path";
         assert_eq!(load_dir(&dir, false).1, [format!("{}:1:{separator}", config.display())]);
-        write(&dir, "config", &format!("theme = {}/none\n", dir.display()));
+        write(&dir, "config", &format!("theme = {}/none.toml\n", dir.display()));
         let absent = format!("{}:1:theme: failed to load theme from the path", config.display());
-        assert_eq!(load_dir(&dir, false).1, [format!("{absent} \"{}/none\"", dir.display())]);
-        // A theme cannot name another theme or file; its own errors name it.
-        write(&dir, "themes/Bad", "theme = Nord\nconfig-file = x\nbackground = nope\nforeground = #010101\n");
+        assert_eq!(load_dir(&dir, false).1, [format!("{absent} \"{}/none.toml\"", dir.display())]);
+        write(&dir, "config", &format!("theme = {}/none\n", dir.display()));
+        let not_theme = format!("theme \"{}/none\" is not a theme file, which ends in .toml", dir.display());
+        assert_eq!(load_dir(&dir, false).1, [format!("{}:1:theme: {not_theme}, .yaml, .yml, .json, .jsonc", config.display())]);
+        // A theme file's own errors name it, its line and its column, and
+        // leave tapust's colors.
+        write(&dir, "themes/Bad.toml", "background = \"#010101\"\n[ui]\naccent = \"nope\"\n");
         write(&dir, "config", "theme = Bad\n");
         let (c, d) = load_dir(&dir, false);
-        let bad = themes.join("Bad");
-        assert_eq!(
-            d,
-            [
-                format!("{}:1:theme: a theme file cannot set theme", bad.display()),
-                format!("{}:2:config-file: a theme file cannot set config-file", bad.display()),
-                format!("{}:3:background: invalid value \"nope\"", bad.display()),
-            ]
-        );
-        assert_eq!(c.foreground, rgb(0x010101));
+        assert_eq!(d, [format!("{}:3:10: invalid color \"nope\"", themes.join("Bad.toml").display())]);
+        assert_eq!(c.scheme, Scheme::default());
     }
 }

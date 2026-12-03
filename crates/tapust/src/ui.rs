@@ -13,20 +13,31 @@ use crate::surface::Overlays;
 
 pub type Color = [u8; 4];
 
-/// The interface's colors, mixed from the terminal's.
+/// The interface's colors: the theme's, or mixed from the terminal's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Colors {
     pub bg: Color,
     pub fg: Color,
     /// Secondary text.
     pub dim: Color,
-    /// The tab bar's background.
+    /// The tab bar's background, and the tabs not selected.
     pub bar: Color,
+    /// The selected tab's background and title.
+    pub tab_bg: Color,
+    pub tab_fg: Color,
+    /// The titles of the tabs not selected.
+    pub tab_dim: Color,
+    /// The line under the selected tab.
+    pub tab_indicator: Color,
+    /// The title of a tab that rang its bell.
+    pub tab_attention: Color,
     /// A box's background.
     pub panel: Color,
     /// A selected row or a focused button.
     pub selected: Color,
     pub border: Color,
+    /// The lines between the panes.
+    pub divider: Color,
     pub accent: Color,
     pub danger: Color,
     pub success: Color,
@@ -44,19 +55,33 @@ fn mix(a: Color, b: Color, t: f64) -> Color {
 
 impl Colors {
     pub fn new(config: &Config) -> Colors {
-        let (bg, fg) = (rgb(config.background), rgb(config.foreground));
-        let panel = mix(bg, fg, 0.10);
+        let s = &config.scheme;
+        let (base_bg, base_fg) = (rgb(s.background), rgb(s.foreground));
+        let or = |set: Option<Rgb>, unset: Color| set.map_or(unset, rgb);
+        let (ui, tab) = (&s.ui, &s.tab_bar);
+        let (bg, fg) = (or(ui.background, base_bg), or(ui.foreground, base_fg));
+        let dim = or(ui.dim_foreground, mix(base_bg, base_fg, 0.55));
+        let panel = or(ui.panel, mix(base_bg, base_fg, 0.10));
+        let divider = or(s.split_divider, mix(base_bg, base_fg, 0.30));
+        let accent = or(ui.accent, rgb(s.palette[4]));
+        let danger = or(ui.error, rgb(s.palette[1]));
         Colors {
             bg,
             fg,
-            dim: mix(bg, fg, 0.55),
-            bar: mix(bg, fg, 0.06),
+            dim,
+            bar: or(tab.background, mix(base_bg, base_fg, 0.06)),
+            tab_bg: or(tab.active_background, bg),
+            tab_fg: or(tab.active_foreground, fg),
+            tab_dim: or(tab.inactive_foreground, dim),
+            tab_indicator: or(tab.indicator, accent),
+            tab_attention: or(tab.attention, danger),
             panel,
-            selected: mix(panel, fg, 0.18),
-            border: config.split_divider_color.map_or_else(|| mix(bg, fg, 0.30), rgb),
-            accent: rgb(config.palette[4]),
-            danger: rgb(config.palette[1]),
-            success: rgb(config.palette[2]),
+            selected: or(ui.selection, mix(panel, base_fg, 0.18)),
+            border: or(ui.border, divider),
+            divider,
+            accent,
+            danger,
+            success: or(ui.success, rgb(s.palette[2])),
         }
     }
 
@@ -293,22 +318,22 @@ pub fn tab_bar(c: &mut Canvas, y: i32, bar_width: u32, tabs: &[TabLabel], first:
         let end = i32::from(start + w) * cw as i32;
         let x1 = if slot + 1 == shown { bar_width as i32 } else { end };
         let px = (x1 - x0) as u32;
-        let bg = if tab.active { colors.bg } else { colors.bar };
+        let bg = if tab.active { colors.tab_bg } else { colors.bar };
         c.fill(grid, start, 0, w, bg);
         if tab.active && x1 > end {
-            c.rect(end, y, (x1 - end) as u32, ch, colors.bg);
+            c.rect(end, y, (x1 - end) as u32, ch, colors.tab_bg);
         }
         let fg = match (tab.active, tab.attention) {
-            (_, true) => colors.danger,
-            (true, false) => colors.fg,
-            (false, false) => colors.dim,
+            (_, true) => colors.tab_attention,
+            (true, false) => colors.tab_fg,
+            (false, false) => colors.tab_dim,
         };
         let title = truncate(&tab.title, usize::from(w.saturating_sub(4)));
         let left = start + (w.saturating_sub(3).saturating_sub(width(&title) as u16)) / 2;
         c.text(grid, left.max(start + 1), 0, &title, fg, tab.active);
         c.text(grid, start + w - 2, 0, "\u{d7}", colors.dim, false);
         if tab.active {
-            c.rect(x0, y + ch as i32 - 2, px, 2, colors.accent);
+            c.rect(x0, y + ch as i32 - 2, px, 2, colors.tab_indicator);
         }
         if slot > 0 {
             c.rect(x0, y + 3, 1, ch.saturating_sub(6), colors.border);
@@ -742,7 +767,7 @@ mod tests {
         let row = c.frame.grids[0].row(0);
         let text: String = row.iter().filter(|cell| cell.ch != 0).map(|cell| char::from_u32(cell.ch).unwrap()).collect();
         assert!(text.contains("one") && text.contains("two"), "{text}");
-        assert!(c.frame.rects.iter().any(|r| r.color == colors.accent && r.x == 200));
+        assert!(c.frame.rects.iter().any(|r| r.color == colors.tab_indicator && r.x == 200));
     }
 
     // As GTK's tab bar with expanded tabs, the tabs take the whole bar
@@ -758,8 +783,8 @@ mod tests {
         let ranges = tab_bar(&mut c, 0, 405, &[tab(false), tab(false), tab(true)], 0, &colors);
         assert_eq!(ranges, [(0, (0, 130)), (1, (130, 260)), (2, (260, 405))]);
         assert_eq!(c.hit_at(404.0, 5.0), Some(Hit::TabClose(2)));
-        assert!(c.frame.rects.iter().any(|r| r.color == colors.accent && (r.x, r.w) == (260, 145)));
-        assert!(c.frame.rects.iter().any(|r| r.color == colors.bg && (r.x, r.w) == (400, 5)));
+        assert!(c.frame.rects.iter().any(|r| r.color == colors.tab_indicator && (r.x, r.w) == (260, 145)));
+        assert!(c.frame.rects.iter().any(|r| r.color == colors.tab_bg && (r.x, r.w) == (400, 5)));
     }
 
     #[test]

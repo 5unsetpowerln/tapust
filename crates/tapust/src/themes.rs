@@ -1,25 +1,27 @@
 //! The themes tapust ships: ghostty's theme collection (iTerm2-Color-Schemes,
-//! MIT, see themes/LICENSE), embedded as the gzipped tar ghostty pins and
-//! read when a theme is not among the user's own.
+//! MIT, see themes/LICENSE) as TOML theme files, embedded as a gzipped tar
+//! and read when a theme is not among the user's own.
 
 use std::io::Read;
 
-static ARCHIVE: &[u8] = include_bytes!("../themes/ghostty-themes.tgz");
+static ARCHIVE: &[u8] = include_bytes!("../themes/themes.tgz");
 
-/// The archive's directory of themes.
-const DIR: &str = "ghostty/";
+/// The name of the theme at `path` in the archive.
+fn name(path: &str) -> Option<&str> {
+    path.strip_prefix("themes/")?.strip_suffix(".toml")
+}
 
-/// The file of the bundled theme `name`, if there is one.
+/// The TOML file of the bundled theme `name`, if there is one.
 pub fn bundled(name: &str) -> Option<Vec<u8>> {
     let tar = gunzip(ARCHIVE);
-    files(&tar).find(|(path, _)| path.strip_prefix(DIR) == Some(name)).map(|(_, data)| data.to_vec())
+    files(&tar).find(|(path, _)| self::name(path) == Some(name)).map(|(_, data)| data.to_vec())
 }
 
 /// The names of the bundled themes.
 #[cfg(test)]
 pub fn names() -> Vec<String> {
     let tar = gunzip(ARCHIVE);
-    files(&tar).filter_map(|(path, _)| path.strip_prefix(DIR).map(str::to_owned)).collect()
+    files(&tar).filter_map(|(path, _)| name(path).map(str::to_owned)).collect()
 }
 
 fn gunzip(data: &'static [u8]) -> Vec<u8> {
@@ -61,10 +63,11 @@ mod tests {
         let names = names();
         assert_eq!(names.len(), 890);
         assert!(names.iter().all(|n| n.is_ascii() && !n.contains('/')), "{names:?}");
-        let theme = bundled("Tomorrow Night").expect("Tomorrow Night");
-        let text = String::from_utf8(theme).unwrap();
-        assert!(text.contains("background = #1d1f21\n"), "{text}");
+        let theme = crate::scheme::parse("toml", &bundled("Tomorrow Night").expect("Tomorrow Night")).unwrap();
+        assert_eq!(theme.background, term::Rgb { r: 0x1d, g: 0x1f, b: 0x21 });
         assert_eq!(bundled("tomorrow night"), None);
+        assert_eq!(bundled("Tomorrow Night.toml"), None);
         assert_eq!(bundled("Nope"), None);
     }
+
 }

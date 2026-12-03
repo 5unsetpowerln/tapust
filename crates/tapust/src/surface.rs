@@ -1764,7 +1764,7 @@ impl Surface {
         let config = self.config.borrow();
         let search = self.search.borrow().open;
         let veil = (self.split.get() && !self.focused.get() && !search).then(|| {
-            let fill = config.unfocused_split_fill.unwrap_or(config.background);
+            let fill = config.scheme.unfocused_split_fill.unwrap_or(config.scheme.background);
             ([fill.r, fill.g, fill.b], 1.0 - config.unfocused_split_opacity)
         });
         let url = self.hover.borrow().as_ref().map(|link| {

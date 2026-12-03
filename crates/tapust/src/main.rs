@@ -17,6 +17,7 @@ mod mouse;
 mod notifications;
 mod palette;
 mod pty;
+mod scheme;
 mod search;
 mod selection;
 mod shell;
