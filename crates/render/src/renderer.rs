@@ -794,4 +794,24 @@ mod tests {
         assert_eq!((at(0, 0), at(299, 299), at(300, 0)), (&[1, 2, 3, 4][..], &[1, 2, 3, 4][..], &[0; 4][..]));
         assert_eq!((at(0, 301), at(299, 600), at(0, 300)), (&[5, 6, 7, 8][..], &[5, 6, 7, 8][..], &[0; 4][..]));
     }
+
+    // An image is drawn at its own size, each premultiplied pixel blended
+    // over what is under it.
+    #[test]
+    fn an_image_is_drawn_pixel_for_pixel() {
+        use crate::frame::{Image, Pixels};
+        let gpu = Gpu::new(None).expect("a GPU");
+        let fonts = Fonts::new(font::DEFAULT_FAMILY, 12.0, 1.0).expect("the bundled font");
+        let mut renderer = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, fonts);
+        let mut target = Target::offscreen(&gpu, 8, 8);
+        let mut frame = Frame::new([0, 0, 0, 255], 255);
+        // Red, green at half alpha, blue and nothing, on black.
+        let rgba = [[255, 0, 0, 255], [0, 128, 0, 128], [0, 0, 255, 255], [0, 0, 0, 0]].concat();
+        frame.images.push(Image { x: 3, y: 2, pixels: Arc::new(Pixels::new(2, 2, rgba)) });
+        renderer.draw(&gpu, &mut target, &mut frame, (0, 0, 8, 8), true);
+        let pixels = target.pixels(&gpu);
+        let at = |x: usize, y: usize| <[u8; 4]>::try_from(&pixels[(y * 8 + x) * 4..][..4]).unwrap();
+        assert_eq!([at(3, 2), at(4, 2), at(3, 3), at(4, 3)], [[255, 0, 0, 255], [0, 128, 0, 255], [0, 0, 255, 255], [0, 0, 0, 255]]);
+        assert_eq!([at(2, 2), at(5, 2), at(3, 4)], [[0, 0, 0, 255]; 3]);
+    }
 }
