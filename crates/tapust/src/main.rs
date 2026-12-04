@@ -1,3 +1,7 @@
+// tapust is a GUI program on Windows: started from the Start menu or the
+// desktop, it opens no console window of its own.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod action;
 mod app;
 mod bindings;
@@ -63,6 +67,7 @@ fn parse_args(args: &[OsString]) -> Option<Cli> {
 /// Runs tapust again with `args` in a new session, which has no
 /// controlling terminal: closing the terminal the command line ran in
 /// sends it no SIGHUP, and it writes nowhere that could go away.
+#[cfg(unix)]
 fn fork(args: &[OsString]) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -79,7 +84,42 @@ fn fork(args: &[OsString]) -> std::io::Result<()> {
     command.spawn().map(drop)
 }
 
+/// Runs tapust again with `args` detached from the console the command
+/// line ran in, so that closing it does not end tapust, in a process group
+/// of its own, which gets none of that console's Ctrl+C.
+#[cfg(windows)]
+fn fork(args: &[OsString]) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).spawn().map(drop)
+}
+
+/// The console tapust was started from on Windows, which a GUI program does
+/// not get: the command line's messages go there, and tapust leaves it
+/// before it opens its windows, so that closing it does not end tapust.
+#[cfg(windows)]
+mod console {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole};
+
+    pub fn attach() {
+        // SAFETY: tapust has no console of its own; none to attach to is fine.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+
+    pub fn leave() {
+        // SAFETY: detaching from the console attached to, if any.
+        unsafe { FreeConsole() };
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    console::attach();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (command, layout) = match parse_args(&args).ok_or(USAGE)? {
         Cli::SaveLayout(file) => {
@@ -101,6 +141,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
     };
+    #[cfg(windows)]
+    console::leave();
     // The system's fonts and the GPU are set up while the window opens.
     font::warm_up();
     let event_loop = EventLoop::<mainloop::Call>::with_user_event().build()?;
