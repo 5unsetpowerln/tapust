@@ -107,6 +107,11 @@ fn environment() -> Vec<u16> {
     for var in OTHER_TERMINALS {
         winargs::remove_var(&mut vars, var);
     }
+    // The pipe `tapust --save-layout` reaches this tapust through.
+    match crate::control::path() {
+        Some(pipe) => winargs::set_var(&mut vars, crate::control::ENV, pipe.as_os_str()),
+        None => winargs::remove_var(&mut vars, crate::control::ENV),
+    }
     winargs::sort(&mut vars);
     let mut block = Vec::new();
     for (name, value) in vars {
