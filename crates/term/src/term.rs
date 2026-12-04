@@ -2271,3 +2271,22 @@ fn decode_hex(hex: &[u8]) -> Option<Vec<u8>> {
     hex.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect()
 }
 
+#[cfg(test)]
+mod cwd_tests {
+    use super::parse_cwd;
+
+    /// A Windows shell's OSC 7: the drive's path, on this computer whatever
+    /// the case of its name.
+    #[test]
+    fn windows_shells_report_drive_paths() {
+        let cwd = |url: &str| parse_cwd(url.as_bytes(), "DESKTOP-1", true);
+        assert_eq!(cwd("file://desktop-1/C:/Users/me/My%20Files").as_deref(), Some(r"C:\Users\me\My Files"));
+        assert_eq!(cwd("file://localhost/d:/").as_deref(), Some(r"d:\"));
+        // A WSL shell's path stays a Linux path; other hosts are ignored.
+        assert_eq!(cwd("file://desktop-1/home/me").as_deref(), Some("/home/me"));
+        assert_eq!(cwd("file://elsewhere/C:/x"), None);
+        // Elsewhere, paths and host names stay as they are.
+        assert_eq!(parse_cwd(b"file://host/C:/x", "host", false).as_deref(), Some("/C:/x"));
+        assert_eq!(parse_cwd(b"file://HOST/x", "host", false), None);
+    }
+}
