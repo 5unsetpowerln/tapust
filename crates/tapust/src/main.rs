@@ -118,6 +118,15 @@ mod console {
         // SAFETY: detaching from the console attached to, if any.
         unsafe { FreeConsole() };
     }
+
+    /// tapust's AppUserModelID, which the installer's Start menu shortcut
+    /// carries: the taskbar groups the windows with the shortcut, and the
+    /// toasts are tapust's.
+    pub fn set_app_id() {
+        let id: Vec<u16> = crate::theme::APP_ID.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated id, set before any window opens.
+        unsafe { windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -146,6 +155,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     #[cfg(windows)]
     console::leave();
+    #[cfg(windows)]
+    console::set_app_id();
     // The system's fonts and the GPU are set up while the window opens.
     font::warm_up();
     let event_loop = EventLoop::<mainloop::Call>::with_user_event().build()?;
