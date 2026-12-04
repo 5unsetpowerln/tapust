@@ -381,7 +381,7 @@ fn new_window_fills_gap() {
 #[test]
 fn new_session_spawns_first_pane() {
     let (s, effects) = Session::new(&Server::new(), None);
-    assert_eq!(effects, [Effect::Spawn { pane: 0, parent: None, inherit_cwd: false }]);
+    assert_eq!(effects, [Effect::Spawn { pane: 0, parent: None, inherit_cwd: false, split: false }]);
     assert_eq!(s.active_pane(), 0);
 }
 
@@ -390,10 +390,10 @@ fn split_effects() {
     let mut s = new_session();
     let effects =
         ok(&mut s, Command::SplitWindow { horizontal: true, before: false, full: false, cwd_of_active: true });
-    assert_eq!(effects, [Effect::Spawn { pane: 1, parent: Some(0), inherit_cwd: true }]);
+    assert_eq!(effects, [Effect::Spawn { pane: 1, parent: Some(0), inherit_cwd: true, split: true }]);
     // Without -c the new window still comes from the active pane.
     let effects = ok(&mut s, Command::NewWindow { cwd_of_active: false, at: NewAt::Free });
-    assert_eq!(effects, [Effect::Spawn { pane: 2, parent: Some(1), inherit_cwd: false }]);
+    assert_eq!(effects, [Effect::Spawn { pane: 2, parent: Some(1), inherit_cwd: false, split: false }]);
 }
 
 #[test]
@@ -423,7 +423,7 @@ fn prefix_then_split() {
     let mut s = new_session();
     assert_eq!(s.key(ctrl('b'), t), KeyResult::Handled(vec![]));
     let KeyResult::Handled(effects) = s.key(ch('%'), t) else { panic!() };
-    assert_eq!(effects, [Effect::Spawn { pane: 1, parent: Some(0), inherit_cwd: true }]);
+    assert_eq!(effects, [Effect::Spawn { pane: 1, parent: Some(0), inherit_cwd: true, split: true }]);
     assert_eq!(ids(&s).len(), 2);
     assert_eq!(s.key(ch('a'), t), KeyResult::Forward(1));
 }
@@ -1305,7 +1305,7 @@ fn panes_and_windows_are_numbered_across_sessions() {
     ok(&mut s0, split(true));
     // New Window: the first pane comes from the active pane of another session.
     let (mut s1, effects) = Session::new(&server, Some(1));
-    assert_eq!(effects, [Effect::Spawn { pane: 2, parent: Some(1), inherit_cwd: true }]);
+    assert_eq!(effects, [Effect::Spawn { pane: 2, parent: Some(1), inherit_cwd: true, split: false }]);
     assert_eq!(layout_of(&s1), ["0:@1:2*"]);
     new_window(&mut s0);
     new_window(&mut s1);
@@ -1341,7 +1341,7 @@ fn move_window_goes_to_the_position_with_its_panes() {
     assert_eq!(layout_of(&s0), ["2:@2:3*"]);
     // Commands go on in the new session with the moved panes.
     let effects = ok(&mut s1, split(false));
-    assert_eq!(effects, [Effect::Spawn { pane: 6, parent: Some(2), inherit_cwd: false }]);
+    assert_eq!(effects, [Effect::Spawn { pane: 6, parent: Some(2), inherit_cwd: false, split: true }]);
 }
 
 #[test]
@@ -1480,7 +1480,7 @@ fn restore_makes_windows_of_split_trees() {
     assert_eq!(s.tree(0), Some((&restored, None, 1)));
     assert_eq!(s.tree(1), Some((&Node::Leaf(4), None, 4)));
     let spawns: Vec<Effect> =
-        panes.iter().map(|&pane| Effect::Spawn { pane, parent: None, inherit_cwd: false }).collect();
+        panes.iter().map(|&pane| Effect::Spawn { pane, parent: None, inherit_cwd: false, split: false }).collect();
     assert_eq!(effects, spawns);
     let windows = s.windows();
     assert_eq!(windows.iter().map(|w| (w.index, w.active)).collect::<Vec<_>>(), [(0, true), (1, false)]);

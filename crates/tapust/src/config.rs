@@ -1176,6 +1176,9 @@ mod tests {
         assert_eq!(c.profiles, [Profile { name: "a".into(), command: shell("env A=1 x") }, Profile { name: "b".into(), command: shell("y") }]);
         assert_eq!(ok("profile = a = x\nprofile =").profiles, []);
         assert_eq!(ok("default-profile = a\ndefault-profile =").default_profile, None);
+        assert!(!ok("").split_inherit_profile);
+        assert!(ok("split-inherit-profile = true").split_inherit_profile);
+        assert!(!ok("split-inherit-profile = true\nsplit-inherit-profile =").split_inherit_profile);
         for bad in ["profile = no command", "profile = = x", "profile = a ="] {
             assert_eq!(errors(bad).len(), 1, "{bad:?}");
         }
