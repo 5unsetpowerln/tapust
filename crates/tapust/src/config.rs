@@ -7,8 +7,10 @@
 //! file that `theme` names (see scheme).
 
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::ffi::CStr;
 use std::fmt;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -201,7 +203,10 @@ impl Default for Config {
             window_padding_balance: PaddingBalance::False,
             window_padding_color: PaddingColor::Background,
             command: None,
-            working_directory: WorkingDirectory::Inherit,
+            // Windows Terminal starts its profiles in %USERPROFILE%; a
+            // program started from the Start menu has no directory of the
+            // user's to inherit.
+            working_directory: if cfg!(windows) { WorkingDirectory::Home } else { WorkingDirectory::Inherit },
             copy_on_select: CopyOnSelect::Primary,
             confirm_close_surface: ConfirmClose::True,
             keybind: Keybinds::default(),
@@ -262,19 +267,35 @@ impl fmt::Display for Diagnostic {
 }
 
 /// The configuration file: `$XDG_CONFIG_HOME/tapust/config`, with
-/// `~/.config` for an unset or empty XDG_CONFIG_HOME.
+/// `~/.config` for an unset or empty XDG_CONFIG_HOME (`%APPDATA%` on
+/// Windows).
 pub fn path() -> Result<PathBuf, String> {
     match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => Ok(PathBuf::from(dir).join("tapust/config")),
-        None => {
-            let home = home().ok_or("neither XDG_CONFIG_HOME nor a home directory is known")?;
-            Ok(home.join(".config/tapust/config"))
-        }
+        Some(dir) => Ok(PathBuf::from(dir).join("tapust").join("config")),
+        None => Ok(config_home()?.join("tapust").join("config")),
     }
+}
+
+#[cfg(unix)]
+fn config_home() -> Result<PathBuf, String> {
+    Ok(home().ok_or("neither XDG_CONFIG_HOME nor a home directory is known")?.join(".config"))
+}
+
+#[cfg(windows)]
+fn config_home() -> Result<PathBuf, String> {
+    let dir = std::env::var_os("APPDATA").filter(|v| !v.is_empty());
+    dir.map(PathBuf::from).ok_or_else(|| "neither XDG_CONFIG_HOME nor APPDATA is set".to_owned())
+}
+
+/// The user's profile directory (USERPROFILE).
+#[cfg(windows)]
+pub fn home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
 /// $HOME, else the password database's home directory (ghostty's
 /// internal_os.home).
+#[cfg(unix)]
 pub fn home() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         return Some(PathBuf::from(home));
