@@ -1,7 +1,10 @@
-//! What the renderer draws into a viewport: grids of resolved cells, then the
-//! cursors, then rectangles over them. Positions are in pixels from the
+//! What the renderer draws into a viewport: grids of resolved cells, then
+//! images, then the cursors, then rectangles over them. Positions are in pixels from the
 //! viewport's top-left corner. Colors are already resolved, so the renderer
 //! knows nothing about palettes, styles or the multiplexer.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use term::Underline;
 
@@ -166,8 +169,36 @@ pub struct Rect {
     pub color: [u8; 4],
 }
 
+/// An image's premultiplied RGBA pixels, row by row. `id` tells images
+/// apart, so that the renderer puts each in its atlas once.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pixels {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Pixels {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Pixels {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        assert_eq!(rgba.len(), width as usize * height as usize * 4, "{width} x {height} RGBA pixels");
+        Pixels { id: NEXT.fetch_add(1, Ordering::Relaxed), width, height, rgba }
+    }
+}
+
+/// An image drawn at its own size with its top-left corner at (`x`, `y`),
+/// over the grids and under the cursors and the rectangles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub x: i32,
+    pub y: i32,
+    pub pixels: Arc<Pixels>,
+}
+
 pub struct Frame {
     pub grids: Vec<Grid>,
+    pub images: Vec<Image>,
     pub cursors: Vec<FrameCursor>,
     pub rects: Vec<Rect>,
     /// The background wherever no pane is, which the viewport is cleared to.
@@ -179,6 +210,6 @@ pub struct Frame {
 
 impl Frame {
     pub fn new(window_bg: [u8; 4], opacity: u8) -> Frame {
-        Frame { grids: Vec::new(), cursors: Vec::new(), rects: Vec::new(), window_bg, opacity }
+        Frame { grids: Vec::new(), images: Vec::new(), cursors: Vec::new(), rects: Vec::new(), window_bg, opacity }
     }
 }

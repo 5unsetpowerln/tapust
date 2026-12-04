@@ -3,8 +3,8 @@
 //! 2. Backgrounds: one quad per pane whose fragment shader looks up the cell
 //!    under each pixel in the pane's `cols x rows` texture, and shows the
 //!    pane's background around the cells.
-//! 3. Foreground: one instanced draw of quads for glyphs and underlines
-//!    (from one RGBA atlas) and rectangles (cursors, strikethroughs,
+//! 3. Foreground: one instanced draw of quads for glyphs, underlines and
+//!    images (from one RGBA atlas) and rectangles (cursors, strikethroughs,
 //!    box-drawing lines, the frame's rects).
 //!
 //! Only dirty grid rows rebuild their background texels and instances.
@@ -309,6 +309,8 @@ pub struct Renderer {
     ascii: Box<[[Option<Glyph>; 128]; 4]>,
     glyphs: HashMap<(u32, Face), Option<Glyph>>,
     clusters: HashMap<(Box<str>, Face), Option<Glyph>>,
+    /// The images by their pixels' id, put in the atlas; None when it was full.
+    images: HashMap<u64, Option<Glyph>>,
     /// The instance of each underline kind (by `Underline as usize`) for a
     /// cell at (0, 0) in color 0, measured from `fonts`; empty until the
     /// first frame drawn with these fonts.
@@ -367,6 +369,7 @@ impl Renderer {
             ascii: Box::new([[None; 128]; 4]),
             glyphs: HashMap::new(),
             clusters: HashMap::new(),
+            images: HashMap::new(),
             underlines: Vec::new(),
             upload: Vec::new(),
             texels: Vec::new(),
@@ -380,6 +383,7 @@ impl Renderer {
         *self.ascii = [[None; 128]; 4];
         self.glyphs.clear();
         self.clusters.clear();
+        self.images.clear();
         self.underlines.clear();
         self.grids.clear();
         self.atlas.x = 0;
@@ -599,6 +603,28 @@ impl Renderer {
                 upload.extend_from_slice(row);
             }
             self.grids.insert(grid.id, cache);
+        }
+        for image in &frame.images {
+            let pixels = &image.pixels;
+            let glyph = match self.images.get(&pixels.id) {
+                Some(glyph) => *glyph,
+                None => {
+                    let uv = self.atlas.add(pixels.width, pixels.height, &pixels.rgba);
+                    let size = [pixels.width as u16, pixels.height as u16];
+                    let glyph = uv.map(|uv| Glyph { uv, size, offset: [0, 0], colored: true });
+                    self.images.insert(pixels.id, glyph);
+                    glyph
+                }
+            };
+            if let Some(g) = glyph {
+                upload.push(Instance {
+                    pos: [image.x as i16, image.y as i16],
+                    size: g.size,
+                    uv: g.uv,
+                    color: [255; 4],
+                    flags: FLAG_COLORED,
+                });
+            }
         }
         let (cw, ch) = (self.fonts.cell_width as i32, self.fonts.cell_height as i32);
         for cursor in &frame.cursors {
