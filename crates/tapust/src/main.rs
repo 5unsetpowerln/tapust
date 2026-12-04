@@ -24,7 +24,9 @@ mod pty;
 mod scheme;
 mod search;
 mod selection;
+#[cfg(unix)]
 mod shell;
+#[cfg(unix)]
 mod signals;
 mod surface;
 mod theme;
@@ -149,6 +151,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let display = event_loop.owned_display_handle();
     let gpu = std::thread::Builder::new().name("gpu".into()).spawn(move || render::Gpu::new(Some(Box::new(display))))?;
     mainloop::set_proxy(event_loop.create_proxy());
+    #[cfg(unix)]
     signals::listen()?;
     let mut driver = app::Driver::new(command, layout, gpu);
     event_loop.run_app(&mut driver)?;

@@ -275,12 +275,12 @@ impl Drop for Surface {
     }
 }
 
-/// ghostty's surface id: random and never 0.
+/// ghostty's surface id: random and never 0. The standard library's hash
+/// keys are random per process and differ per RandomState.
 fn surface_id() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
     loop {
-        let mut id = 0u64;
-        let n = unsafe { libc::getrandom((&mut id as *mut u64).cast(), 8, 0) };
-        assert_eq!(n, 8, "getrandom: {}", std::io::Error::last_os_error());
+        let id = RandomState::new().hash_one(0u8);
         if id != 0 {
             return id;
         }

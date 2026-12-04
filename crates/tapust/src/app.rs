@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -230,10 +231,7 @@ impl App {
             return;
         }
         let editor = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var_os(v).filter(|e| !e.is_empty()));
-        let mut line = editor.unwrap_or_else(|| "vi".into());
-        line.push(" ");
-        line.push(shell_quote(path.as_os_str()));
-        *self.command.borrow_mut() = Some(vec!["/bin/sh".into(), "-c".into(), line]);
+        *self.command.borrow_mut() = Some(editor_command(editor, path.as_os_str()));
         self.new_window(None);
     }
 
@@ -558,7 +556,26 @@ fn create_config(path: &Path) -> Result<(), String> {
     make().map_err(|err| format!("Cannot create {}: {err}", path.display()))
 }
 
+/// The command that edits `file` with `editor` (VISUAL or EDITOR): a
+/// command line for /bin/sh, by default vi.
+#[cfg(unix)]
+fn editor_command(editor: Option<OsString>, file: &std::ffi::OsStr) -> Vec<OsString> {
+    let mut line = editor.unwrap_or_else(|| "vi".into());
+    line.push(" ");
+    line.push(shell_quote(file));
+    vec!["/bin/sh".into(), "-c".into(), line]
+}
+
+/// The command that edits `file` with `editor` (VISUAL or EDITOR, whose
+/// words are the program and its arguments), by default Notepad.
+#[cfg(windows)]
+fn editor_command(editor: Option<OsString>, file: &std::ffi::OsStr) -> Vec<OsString> {
+    let editor = editor.map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "notepad.exe".to_owned());
+    editor.split_whitespace().map(OsString::from).chain([file.to_owned()]).collect()
+}
+
 /// `word` quoted for /bin/sh.
+#[cfg(unix)]
 fn shell_quote(word: &std::ffi::OsStr) -> OsString {
     let mut quoted = b"'".to_vec();
     for &b in word.as_bytes() {
