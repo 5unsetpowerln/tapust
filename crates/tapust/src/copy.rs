@@ -2749,6 +2749,45 @@ mod tests {
     use super::*;
     use CopyCommand::*;
 
+    /// Oniguruma, which copy mode searches with where there is no regcomp,
+    /// finds what the C library's regcomp finds: the leftmost match, and
+    /// the longest one there.
+    #[test]
+    #[cfg(unix)]
+    fn oniguruma_matches_what_regcomp_matches() {
+        let cases = [
+            ("a|ab", "xabc", false, false),
+            ("foo|foobar", "a foobar b", false, false),
+            ("(a|ab)(c|bcd)", "abcd", false, false),
+            ("g.mma", "the gamma ray", false, false),
+            ("^b", "bcd", false, false),
+            ("^b", "bcd", false, true),
+            ("^b", "abc", false, false),
+            ("[0-9]+", "ab123cd", false, false),
+            ("o+", "fooo", false, false),
+            ("a{2,3}", "aaaa", false, false),
+            ("x*", "abc", false, false),
+            ("$", "abc", false, false),
+            ("[[:alpha:]]+", "12ab3", false, false),
+            ("HELLO", "say hello", true, false),
+            ("HELLO", "say hello", false, false),
+            ("(", "(", false, false),
+        ];
+        for (pattern, text, icase, notbol) in cases {
+            let text = CString::new(text).unwrap();
+            let posix = posix::Regex::new(pattern, icase).map(|r| r.exec(&text, notbol));
+            let onig = oniguruma::Regex::new(pattern, icase).map(|r| r.exec(&text, notbol));
+            assert_eq!(onig, posix, "{pattern:?} on {text:?}, icase {icase}, notbol {notbol}");
+        }
+        // POSIX's choice where backtracking would stop at the first alternative.
+        let regex = oniguruma::Regex::new("a|ab", false).unwrap();
+        assert_eq!(regex.exec(c"xabc", false), Some((1, 3)));
+        // Characters, as regcomp takes them in the UTF-8 locale GTK sets up
+        // (this test runs in the C locale, where regcomp takes bytes).
+        let regex = oniguruma::Regex::new("\u{e9}+", false).unwrap();
+        assert_eq!(regex.exec(&CString::new("caf\u{e9}\u{e9}!").unwrap(), false), Some((3, 7)));
+    }
+
     fn term(cols: u16, rows: u16, text: &str) -> Terminal {
         let mut t = Terminal::new(cols, rows, 1000);
         t.feed(text.replace('\n', "\r\n").as_bytes());
