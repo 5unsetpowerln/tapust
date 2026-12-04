@@ -50,6 +50,9 @@ pub const DROP_WAIT: Duration = Duration::from_millis(300);
 /// A rectangle in device pixels: x, y, width, height.
 type PixelRect = (i32, i32, u32, u32);
 
+/// A terminal's size: columns, rows, and the cell in pixels.
+type TermSize = (u16, u16, (u32, u32));
+
 /// The pixels on each side of a divider that take the pointer (GTK's paned
 /// handle's HANDLE_EXTRA_SIZE).
 const DIVIDER_GRAB: i32 = 6;
@@ -59,8 +62,12 @@ pub struct Pane {
     pub io: Option<PaneIo<term::Terminal>>,
     /// The directory the shell starts in.
     pub cwd: PathBuf,
-    /// What the pane runs instead of the configured command (`-e`'s program).
-    program: Option<Vec<OsString>>,
+    /// What the pane runs instead of the configured command: `-e`'s
+    /// program, or its profile's.
+    program: Option<Program>,
+    /// The pane waits for its profile to be chosen, with the size it got
+    /// meanwhile, if any.
+    choosing: Option<Option<TermSize>>,
     /// The terminal title (OSC 0/2) last seen; empty until the program sets one.
     pub title: String,
     /// ghostty's surface title override (Change Terminal Title).
@@ -198,6 +205,8 @@ enum ListKind {
     /// The command palette, run on the pane it was opened for.
     Palette(PaneId),
     TabOverview,
+    /// The profiles for a new pane, which closes if none is chosen.
+    Profiles(PaneId),
 }
 
 struct List {
@@ -209,6 +218,8 @@ struct List {
     scroll: usize,
     /// The rows the last frame had room for.
     fit: usize,
+    /// The entry shown in bold: the default profile.
+    bold: Option<usize>,
 }
 
 struct Menu {
@@ -295,6 +306,8 @@ pub struct Window {
     scrollbar_over: Cell<Option<PaneId>>,
     /// The input method is on: it takes the keys meant as text.
     ime_on: Cell<bool>,
+    /// The profile that the next new pane starts, chosen in the palette.
+    next_profile: Cell<Option<usize>>,
     /// The input method's cursor area last given: giving it commits the
     /// text input's state, which mutter answers with the preedit again, so
     /// an unchanged one is not given again (as GTK).
@@ -487,6 +500,7 @@ impl Window {
             grab: Cell::new(None),
             scrollbar_over: Cell::new(None),
             ime_on: Cell::new(true),
+            next_profile: Cell::new(None),
             ime_area: Cell::new(None),
             tab_scroll: Cell::new((0, None)),
             tab_ranges: RefCell::new(Vec::new()),
@@ -835,6 +849,7 @@ impl Window {
     fn open_palette(self: &Rc<Self>, pane: PaneId) {
         let config = self.app.config();
         let mut entries = palette::commands(&config, self.app.prefix());
+        entries.extend(palette::profile_commands(&crate::profiles::profiles(&config).0));
         entries.extend(self.app.focus_entries());
         entries.sort_by(palette::compare);
         self.show_list(ListKind::Palette(pane), entries, 0);
@@ -870,9 +885,33 @@ impl Window {
         self.show_list(ListKind::TabOverview, entries, selected);
     }
 
+    /// The profile list for `pane`, which starts the one chosen; the
+    /// default is selected and in bold.
+    fn choose_profile(self: &Rc<Self>, pane: PaneId) {
+        let (profiles, default) = crate::profiles::profiles(&self.app.config());
+        self.show_list(ListKind::Profiles(pane), palette::profile_choices(&profiles), default);
+    }
+
+    /// Starts `profile` in the waiting `pane`, at once if it has its size.
+    fn start_profile(self: &Rc<Self>, pane: PaneId, profile: usize) {
+        let (profiles, _) = crate::profiles::profiles(&self.app.config());
+        let Some(profile) = profiles.get(profile) else { return };
+        {
+            let mut st = self.state.borrow_mut();
+            let st = &mut *st;
+            let Some(p) = st.panes.get_mut(&pane) else { return };
+            p.program = Some(profile.program_in(p.pwd.as_deref()));
+            if let Some(Some((cols, rows, cell))) = p.choosing.take() {
+                self.spawn(st, pane, cols, rows, cell);
+            }
+        }
+        self.queue_reconcile();
+    }
+
     fn show_list(self: &Rc<Self>, kind: ListKind, entries: Vec<palette::Entry>, selected: usize) {
         let shown = palette::filter(&entries, "");
-        let list = List { kind, entries, query: LineEdit::default(), shown, selected, scroll: 0, fit: 1 };
+        let bold = matches!(kind, ListKind::Profiles(_)).then_some(selected);
+        let list = List { kind, entries, query: LineEdit::default(), shown, selected, scroll: 0, fit: 1, bold };
         self.show_modal(Modal::List(list));
     }
 
@@ -893,6 +932,15 @@ impl Window {
                 self.queue_reconcile();
                 self.schedule_tick();
             }
+            Run::Profile { key, profile } => {
+                self.next_profile.set(Some(profile));
+                let effects = self.state.borrow_mut().session.run_prefix_binding(key, Instant::now());
+                self.apply(effects);
+                self.next_profile.set(None);
+                self.queue_reconcile();
+                self.schedule_tick();
+            }
+            Run::ChooseProfile(profile) => self.start_profile(pane, profile),
             Run::Action(action) => self.run_action(action),
             Run::Focus(id) => self.app.present_surface(id),
             Run::Tab(id) => {
@@ -972,13 +1020,39 @@ impl Window {
         self.queue_geometry();
     }
 
+    /// What a new pane made from `parent` starts, and whether it waits for
+    /// its profile to be chosen: `-e`'s program, the profile the palette
+    /// chose, else as the profiles say (the default for the panes tapust
+    /// starts with), else the configured command.
+    fn start_of(&self, parent: Option<PaneId>, starting: bool) -> (Option<Program>, bool) {
+        if let Some(argv) = self.app.take_command() {
+            return (Some(Program::Argv(argv)), false);
+        }
+        let (profiles, default) = crate::profiles::profiles(&self.app.config());
+        let start = match self.next_profile.take() {
+            Some(profile) => crate::profiles::Start::Profile(profile),
+            None => crate::profiles::start(profiles.len(), default, starting),
+        };
+        match start {
+            crate::profiles::Start::Configured => (None, false),
+            crate::profiles::Start::Profile(i) => {
+                (profiles.get(i).map(|p| p.program_in(self.app.reported_dir(parent).as_deref())), false)
+            }
+            crate::profiles::Start::Choice => (None, true),
+        }
+    }
+
     /// Starts the pane's program in a `cols` x `rows` terminal of `cell`
-    /// pixel cells.
+    /// pixel cells, once its profile is chosen.
     fn spawn(&self, st: &mut State, pane: PaneId, cols: u16, rows: u16, cell: (u32, u32)) {
         let Some(p) = st.panes.get_mut(&pane) else { return };
+        if let Some(size) = &mut p.choosing {
+            *size = Some((cols, rows, cell));
+            return;
+        }
         let config = self.app.config();
         let program = match (p.program.take(), &config.command) {
-            (Some(argv), _) => Program::Argv(argv),
+            (Some(program), _) => program,
             (None, None) => Program::LoginShell,
             (None, Some(ConfigCommand::Shell(line))) => Program::ShellCommand(line.clone()),
             (None, Some(ConfigCommand::Direct(words))) => Program::Argv(words.iter().map(OsString::from).collect()),
@@ -1222,17 +1296,31 @@ impl Window {
                 Effect::Spawn { pane, parent, inherit_cwd } => {
                     let (points, cwd) = self.app.origin(parent, inherit_cwd);
                     // A restored pane's directory, while it is still there.
-                    let restored = self.app.take_restored_cwd(pane).filter(|dir| dir.is_dir());
-                    let cwd = restored.unwrap_or(cwd);
+                    let restored = self.app.take_restored_cwd(pane);
+                    // The panes tapust starts with take the default profile.
+                    let starting = restored.is_some() | self.app.take_first();
+                    let cwd = restored.filter(|dir| dir.is_dir()).unwrap_or(cwd);
                     self.app.set_owner(pane, self);
                     let weak = Rc::downgrade(&self.app);
                     let handler: surface::Handler = Rc::new(move |event| weak.upgrade().is_some_and(|app| app.handle(pane, event)));
                     let scale = self.geometry.borrow().scale;
                     let surface = Surface::new(pane, self.app.config(), points, scale, handler);
-                    let program = self.app.take_command();
-                    let pane_state =
-                        Pane { surface, io: None, cwd, program, title: String::new(), title_override: None, pwd: None, child_exited: false };
+                    let (program, choosing) = self.start_of(parent, starting);
+                    let pane_state = Pane {
+                        surface,
+                        io: None,
+                        cwd,
+                        program,
+                        choosing: choosing.then_some(None),
+                        title: String::new(),
+                        title_override: None,
+                        pwd: None,
+                        child_exited: false,
+                    };
                     self.state.borrow_mut().panes.insert(pane, pane_state);
+                    if choosing {
+                        self.choose_profile(pane);
+                    }
                 }
                 Effect::Destroy { pane } => {
                     self.app.forget_owner(pane);
@@ -2010,13 +2098,18 @@ impl Window {
     }
 
     fn close_modal(self: &Rc<Self>) {
-        self.modal.borrow_mut().take();
+        let closed = self.modal.borrow_mut().take();
         self.modal_ui.borrow_mut().take();
         self.sync_focus();
         self.dirty.set(true);
         // A new tab of the overview starts a session the ended one left.
         if self.session_ended.get() && self.state.borrow().session.windows().is_empty() {
             self.close_later();
+        }
+        // A pane whose profile list goes without a choice closes, as if its
+        // program had exited.
+        if let Some(Modal::List(List { kind: ListKind::Profiles(pane), .. })) = closed {
+            self.close_pane(pane);
         }
     }
 
@@ -2262,7 +2355,17 @@ impl Window {
             }
             Some(Modal::List(list)) => {
                 let count = list.shown.len();
-                if is(NamedKey::Escape) || toggles_palette {
+                // Ctrl and a profile's number choose it at once.
+                let numbered = match (&list.kind, &press.key) {
+                    (ListKind::Profiles(_), Key::Character(c)) if ctrl => {
+                        c.parse::<usize>().ok().filter(|n| (1..=9).contains(n) && *n <= list.entries.len())
+                    }
+                    _ => None,
+                };
+                if let Some(n) = numbered {
+                    drop(modal);
+                    self.list_chosen(n - 1);
+                } else if is(NamedKey::Escape) || toggles_palette {
                     drop(modal);
                     self.close_modal();
                 } else if is(NamedKey::ArrowDown) || is(NamedKey::ArrowUp) || is(NamedKey::PageDown) || is(NamedKey::PageUp) {
@@ -2399,7 +2502,7 @@ impl Window {
         self.close_modal();
         let run = list.entries[index].run;
         let pane = match list.kind {
-            ListKind::Palette(pane) => Some(pane),
+            ListKind::Palette(pane) | ListKind::Profiles(pane) => Some(pane),
             ListKind::TabOverview => None,
         };
         // A new tab of the overview after the session ended starts a new one.
@@ -3162,12 +3265,13 @@ impl Window {
                     .map(|&i| {
                         let e = &list.entries[i];
                         let subtitle = if e.action.is_empty() { e.description.clone() } else { e.action.clone() };
-                        Row { title: e.title.clone(), subtitle, accel: e.accel.clone(), emphasized: false }
+                        Row { title: e.title.clone(), subtitle, accel: e.accel.clone(), emphasized: list.bold == Some(i) }
                     })
                     .collect();
                 let placeholder = match list.kind {
                     ListKind::Palette(_) => "Execute a command\u{2026}",
                     ListKind::TabOverview => "Search tabs\u{2026}",
+                    ListKind::Profiles(_) => "Choose a profile\u{2026}",
                 };
                 let view = ui::ListView { entry: &list.query, placeholder, rows: &rows, selected: Some(list.selected), scroll: list.scroll };
                 list.fit = ui::list(&mut c, g.size, &view, colors);

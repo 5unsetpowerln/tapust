@@ -20,6 +20,7 @@ mod mainloop;
 mod mouse;
 mod notifications;
 mod palette;
+mod profiles;
 mod pty;
 mod scheme;
 mod search;

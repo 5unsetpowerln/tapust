@@ -37,6 +37,11 @@ pub enum Run {
     Focus(u64),
     /// The tab overview's choice: selects the tab of this tmux window.
     Tab(u32),
+    /// The binding of tmux's prefix table for the key (a new tab or a
+    /// split), whose new pane starts this profile.
+    Profile { key: mux::Key, profile: usize },
+    /// The profile list's choice: the waiting pane starts this profile.
+    ChooseProfile(usize),
 }
 
 pub struct Entry {
@@ -295,6 +300,51 @@ pub fn commands(config: &Config, prefix: Option<mux::Key>) -> Vec<Entry> {
         .collect()
 }
 
+/// For each profile when there are two or more, as Windows Terminal's
+/// command palette has them: a new tab, a split to the right and a split
+/// down that start it.
+pub fn profile_commands(profiles: &[crate::profiles::Profile]) -> Vec<Entry> {
+    if profiles.len() < 2 {
+        return Vec::new();
+    }
+    let places = [("New Tab", "Open a new tab with", 'c'), ("Split Right", "Split the terminal to the right with", '|'), (
+        "Split Down",
+        "Split the terminal down with",
+        '-',
+    )];
+    let mut entries = Vec::new();
+    for (profile, p) in profiles.iter().enumerate() {
+        for (title, description, c) in places {
+            entries.push(Entry {
+                title: format!("{title}: {}", p.name),
+                description: format!("{description} {}.", p.name),
+                action: p.command_line(),
+                accel: String::new(),
+                run: Run::Profile { key: key(KeyCode::Char(c), false, false), profile },
+                order: 0,
+            });
+        }
+    }
+    entries
+}
+
+/// The profile list: each profile, the first nine with Ctrl and their
+/// number, as Windows Terminal's new tab menu shows them.
+pub fn profile_choices(profiles: &[crate::profiles::Profile]) -> Vec<Entry> {
+    profiles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Entry {
+            title: p.name.clone(),
+            description: String::new(),
+            action: p.command_line(),
+            accel: if i < 9 { format!("Ctrl+{}", i + 1) } else { String::new() },
+            run: Run::ChooseProfile(i),
+            order: i as u64,
+        })
+        .collect()
+}
+
 /// tmux's key as a shortcut label, "Ctrl+B", "Shift+H".
 pub fn key_label(key: mux::Key) -> String {
     let shift = key.mods.shift || matches!(key.code, KeyCode::Char(c) if c.is_uppercase());
@@ -425,6 +475,7 @@ mod tests {
         entries.sort_by(compare);
         entries
     }
+
 
     fn titles(entries: &[Entry], query: &str) -> Vec<String> {
         filter(entries, query).into_iter().map(|i| entries[i].title.clone()).collect()

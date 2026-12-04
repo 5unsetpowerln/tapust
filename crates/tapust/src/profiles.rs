@@ -1,0 +1,467 @@
+//! Profiles, the programs a new pane can start: the configuration's
+//! `profile` lines or, without them, on Windows the shells found there
+//! (PowerShell, the command interpreter and each WSL distribution), as
+//! Windows Terminal offers them.
+
+use crate::config::{self, Config};
+use crate::pty::Program;
+
+/// A program a new pane can start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    pub program: Program,
+    /// The WSL distribution the program enters, which takes a Linux
+    /// directory to start in.
+    pub wsl: Option<String>,
+}
+
+impl Profile {
+    /// The program as the profile list shows it, without the encoded script
+    /// a found PowerShell runs, which says nothing to a reader.
+    pub fn command_line(&self) -> String {
+        match &self.program {
+            Program::LoginShell => "login shell".to_owned(),
+            Program::Argv(argv) => {
+                argv.iter().take_while(|a| *a != "-EncodedCommand").map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ")
+            }
+            Program::ShellCommand(line) => line.clone(),
+        }
+    }
+
+    /// The program, in `dir` when it is a directory of the profile's kind:
+    /// a Linux one for WSL, whose wsl.exe takes it with --cd where the
+    /// profile has --cd (other profiles start in the pane's directory).
+    pub fn program_in(&self, dir: Option<&str>) -> Program {
+        match (&self.program, dir.filter(|d| d.starts_with('/'))) {
+            (Program::Argv(argv), Some(dir)) if self.wsl.is_some() => {
+                let mut argv = argv.clone();
+                if let Some(at) = argv.iter().position(|a| a == "--cd") {
+                    argv.truncate(at + 1);
+                    argv.push(dir.into());
+                }
+                Program::Argv(argv)
+            }
+            _ => self.program.clone(),
+        }
+    }
+}
+
+/// The profiles and which of them is the default: the configuration's
+/// `default-profile`, else the first (on Windows, PowerShell 7 or else
+/// Windows PowerShell when the profiles are the ones found).
+pub fn profiles(config: &Config) -> (Vec<Profile>, usize) {
+    let (profiles, preferred) = if config.profiles.is_empty() {
+        found()
+    } else {
+        (config.profiles.iter().map(configured).collect(), 0)
+    };
+    let named = config.default_profile.as_deref().and_then(|name| profiles.iter().position(|p| p.name == name));
+    (profiles, named.unwrap_or(preferred))
+}
+
+/// What a new pane starts with.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    /// The configured command, or the login shell: there are no profiles.
+    Configured,
+    /// This profile's program.
+    Profile(usize),
+    /// The profile chosen from the list.
+    Choice,
+}
+
+/// The first pane at start and a pane with one profile start the default
+/// profile; a pane made later chooses among two or more.
+pub fn start(profiles: usize, default: usize, first: bool) -> Start {
+    match profiles {
+        0 => Start::Configured,
+        1 => Start::Profile(0),
+        _ if first => Start::Profile(default),
+        _ => Start::Choice,
+    }
+}
+
+fn configured(profile: &config::Profile) -> Profile {
+    let program = match &profile.command {
+        config::Command::Shell(line) => Program::ShellCommand(line.clone()),
+        config::Command::Direct(words) => Program::Argv(words.iter().map(Into::into).collect()),
+    };
+    Profile { name: profile.name.clone(), program, wsl: None }
+}
+
+/// Without `profile` lines, Unix panes run the configured command or the
+/// login shell, as before.
+#[cfg(unix)]
+fn found() -> (Vec<Profile>, usize) {
+    (Vec::new(), 0)
+}
+
+/// The shells on this Windows system, looked for once.
+#[cfg(windows)]
+fn found() -> (Vec<Profile>, usize) {
+    static FOUND: std::sync::OnceLock<(Vec<Profile>, usize)> = std::sync::OnceLock::new();
+    FOUND.get_or_init(windows::find).clone()
+}
+
+/// A PowerShell 7 found on Windows, which Windows Terminal ranks and names
+/// by its major version (0 when unknown), how it was installed and its path
+/// (PowershellCoreProfileGenerator.cpp).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pwsh {
+    pub major: u32,
+    pub flags: u8,
+    pub path: std::path::PathBuf,
+}
+
+/// Windows Terminal's PowerShellFlags, which also rank: the lower, the
+/// better.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod pwsh {
+    pub const STORE: u8 = 1 << 0;
+    pub const SCOOP: u8 = 1 << 1;
+    pub const DOTNET: u8 = 1 << 2;
+    pub const TRADITIONAL: u8 = 1 << 3;
+    pub const WOW_ARM: u8 = 1 << 4;
+    pub const WOW_X86: u8 = 1 << 5;
+    pub const PREVIEW: u8 = 1 << 6;
+}
+
+impl Pwsh {
+    /// The name Windows Terminal gives it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn name(&self) -> String {
+        let flag = |f: u8| self.flags & f != 0;
+        let mut name = "PowerShell".to_owned();
+        if flag(pwsh::STORE) {
+            if flag(pwsh::PREVIEW) {
+                name += " Preview";
+            }
+            name += " (msix)";
+        } else if flag(pwsh::DOTNET) {
+            name += " (dotnet global)";
+        } else if flag(pwsh::SCOOP) {
+            name += " (scoop)";
+        } else {
+            if self.major < 7 {
+                name += " Core";
+            }
+            if self.major != 0 {
+                name += &format!(" {}", self.major);
+            }
+            if flag(pwsh::PREVIEW) {
+                name += " Preview";
+            }
+            if flag(pwsh::WOW_X86) {
+                name += " (x86)";
+            } else if flag(pwsh::WOW_ARM) {
+                name += " (ARM)";
+            }
+        }
+        name
+    }
+}
+
+/// The PowerShell 7s best first, with their names: a higher major version,
+/// then fewer and lesser flags, then the path, as Windows Terminal sorts
+/// them; the best one is plainly "PowerShell", which is the default
+/// profile when there is one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn rank_pwsh(mut found: Vec<Pwsh>) -> Vec<(String, std::path::PathBuf)> {
+    found.sort_by(|a, b| b.major.cmp(&a.major).then(a.flags.cmp(&b.flags)).then(b.path.cmp(&a.path)));
+    let mut ranked: Vec<_> = found.into_iter().map(|p| (p.name(), p.path)).collect();
+    if let Some((name, _)) = ranked.first_mut() {
+        *name = "PowerShell".to_owned();
+    }
+    ranked
+}
+
+/// The major version and whether it is a preview, from the name of a
+/// directory under ...\PowerShell (`7`, `7-preview`); none without a
+/// leading number, which Windows Terminal cannot read either.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn pwsh_version(dir: &str) -> Option<(u32, bool)> {
+    let digits = dir.find(|c: char| !c.is_ascii_digit()).unwrap_or(dir.len());
+    let major = dir[..digits].parse().ok()?;
+    Some((major, dir.contains("-preview")))
+}
+
+/// The WSL distributions under the Lxss key, as Windows Terminal lists
+/// them (WslDistroGenerator.cpp): each `{GUID}` subkey's DistributionName,
+/// without the ones marked Modern and Docker's and Rancher's utility
+/// distributions, which are not for users.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn wsl_distributions<'a>(keys: impl IntoIterator<Item = (&'a str, Option<u32>, Option<&'a str>)>) -> Vec<String> {
+    keys.into_iter()
+        .filter(|(key, _, _)| key.len() == 38 && key.starts_with('{') && key.ends_with('}'))
+        .filter(|(_, modern, _)| *modern != Some(1))
+        .filter_map(|(_, _, name)| name)
+        .filter(|name| !name.starts_with("docker-desktop") && !name.starts_with("rancher-desktop"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Standard base64, with padding, as PowerShell's -EncodedCommand reads it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &byte)| n | u32::from(byte) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { char::from(DIGITS[(n >> (18 - 6 * i) & 63) as usize]) } else { '=' });
+        }
+    }
+    out
+}
+
+/// tapust's PowerShell integration: the prompt reports the directory
+/// (OSC 7, so that a split starts there) and marks itself (OSC 133).
+#[cfg(windows)]
+pub const POWERSHELL_INTEGRATION: &str = r#"# tapust's PowerShell integration, run by the profiles tapust finds.
+$global:__tapust_prompt = $function:prompt
+function global:prompt {
+    $esc = [char]27
+    $location = $executionContext.SessionState.Path.CurrentLocation
+    $report = ""
+    if ($location.Provider.Name -eq "FileSystem") {
+        $path = $location.ProviderPath -replace "\\", "/" -replace "%", "%25" -replace " ", "%20"
+        $report = "$esc]7;file://$env:COMPUTERNAME/$path$esc\"
+    }
+    $prompt = & $global:__tapust_prompt
+    "$report$esc]133;A$esc\$prompt$esc]133;B$esc\"
+}
+"#;
+
+#[cfg(windows)]
+mod windows {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey,
+        RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+    };
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    use super::{POWERSHELL_INTEGRATION, Profile, Pwsh, pwsh, pwsh_version, rank_pwsh, wsl_distributions};
+    use crate::pty::Program;
+
+    /// Windows Terminal's profiles in its order: Windows PowerShell and the
+    /// Command Prompt (defaults.json), the PowerShell 7s, then the WSL
+    /// distributions. The default is the best PowerShell 7, else Windows
+    /// PowerShell.
+    pub(super) fn find() -> (Vec<Profile>, usize) {
+        let powershell = |name: String, exe: &Path| Profile { name, program: Program::Argv(powershell_argv(exe)), wsl: None };
+        let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+        let mut profiles = vec![
+            powershell("Windows PowerShell".to_owned(), &root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")),
+            Profile {
+                name: "Command Prompt".to_owned(),
+                program: Program::Argv(vec![root.join(r"System32\cmd.exe").into()]),
+                wsl: None,
+            },
+        ];
+        let ranked = rank_pwsh(pwsh_installs());
+        let default = if ranked.is_empty() { 0 } else { profiles.len() };
+        profiles.extend(ranked.iter().map(|(name, exe)| powershell(name.clone(), exe)));
+        // wsl.exe from the system directory, so that no other one on PATH
+        // stands in for it; --cd takes a Linux directory from build 19041.
+        let wsl = system_directory().join("wsl.exe");
+        let cd = build_number().is_some_and(|build| build >= 19041);
+        for distribution in installed_distributions() {
+            let mut argv = vec![wsl.clone().into_os_string(), "-d".into(), distribution.clone().into()];
+            if cd {
+                argv.extend(["--cd".into(), "~".into()]);
+            }
+            profiles.push(Profile { name: distribution.clone(), program: Program::Argv(argv), wsl: Some(distribution) });
+        }
+        (profiles, default)
+    }
+
+    fn env_dir(name: &str) -> Option<PathBuf> {
+        std::env::var_os(name).map(PathBuf::from)
+    }
+
+    /// Where Windows Terminal looks for PowerShell 7: versioned directories
+    /// under Program Files (and its x86 and ARM ones), the Store's
+    /// execution aliases, dotnet global tools and scoop.
+    fn pwsh_installs() -> Vec<Pwsh> {
+        let mut found = Vec::new();
+        let mut traditional = |root: Option<PathBuf>, flags: u8| {
+            let Some(entries) = root.and_then(|root| std::fs::read_dir(root.join("PowerShell")).ok()) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path().join("pwsh.exe");
+                let name = entry.file_name();
+                let Some((major, preview)) = name.to_str().and_then(pwsh_version) else { continue };
+                if path.is_file() {
+                    let preview = if preview { pwsh::PREVIEW } else { 0 };
+                    found.push(Pwsh { major, flags: pwsh::TRADITIONAL | flags | preview, path });
+                }
+            }
+        };
+        traditional(env_dir("ProgramFiles"), 0);
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            traditional(env_dir("ProgramFiles(x86)"), pwsh::WOW_X86);
+        }
+        if cfg!(target_arch = "aarch64") {
+            traditional(env_dir("ProgramFiles(Arm)"), pwsh::WOW_ARM);
+        }
+        // The Store's packages; their version is the package's, which only
+        // the packaging API tells, so they rank as unknown.
+        if let Some(aliases) = env_dir("LOCALAPPDATA").map(|d| d.join(r"Microsoft\WindowsApps")) {
+            for (family, flags) in [
+                ("Microsoft.PowerShellPreview_8wekyb3d8bbwe", pwsh::STORE | pwsh::PREVIEW),
+                ("Microsoft.PowerShell_8wekyb3d8bbwe", pwsh::STORE),
+            ] {
+                let path = aliases.join(family).join("pwsh.exe");
+                if path.exists() {
+                    found.push(Pwsh { major: 0, flags, path });
+                }
+            }
+        }
+        if let Some(home) = env_dir("USERPROFILE") {
+            for (dir, flags) in [(r".dotnet\tools", pwsh::DOTNET), (r"scoop\shims", pwsh::SCOOP)] {
+                let path = home.join(dir).join("pwsh.exe");
+                if path.is_file() {
+                    found.push(Pwsh { major: 0, flags, path });
+                }
+            }
+        }
+        found
+    }
+
+    /// PowerShell running tapust's integration, staying open. The script
+    /// goes as a command, base64 of its UTF-16 (-EncodedCommand), not as a
+    /// file to dot-source: Windows' default execution policy (Restricted)
+    /// runs commands but no script files.
+    fn powershell_argv(exe: &Path) -> Vec<std::ffi::OsString> {
+        let encoded = super::base64(&POWERSHELL_INTEGRATION.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        vec![exe.into(), "-NoLogo".into(), "-NoExit".into(), "-EncodedCommand".into(), encoded.into()]
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
+    }
+
+    /// An open registry key, closed when dropped.
+    struct Key(HKEY);
+
+    impl Key {
+        fn open(parent: HKEY, path: &str) -> Option<Key> {
+            let mut key = std::ptr::null_mut();
+            // SAFETY: a NUL-terminated path and a place for the key.
+            let status = unsafe { RegOpenKeyExW(parent, wide(path).as_ptr(), 0, KEY_READ, &mut key) };
+            (status == ERROR_SUCCESS).then_some(Key(key))
+        }
+
+        fn subkeys(&self) -> Vec<String> {
+            let mut names = Vec::new();
+            for index in 0.. {
+                let mut name = [0u16; 256];
+                let mut length = name.len() as u32;
+                // SAFETY: a buffer of `length` units for the name.
+                let status = unsafe {
+                    RegEnumKeyExW(
+                        self.0,
+                        index,
+                        name.as_mut_ptr(),
+                        &mut length,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if status != ERROR_SUCCESS {
+                    break;
+                }
+                names.push(String::from_utf16_lossy(&name[..length as usize]));
+            }
+            names
+        }
+
+        fn dword(&self, sub: &str, value: &str) -> Option<u32> {
+            let mut data = 0u32;
+            let mut size = 4u32;
+            // SAFETY: a DWORD's place and size.
+            let status = unsafe {
+                RegGetValueW(
+                    self.0,
+                    wide(sub).as_ptr(),
+                    wide(value).as_ptr(),
+                    RRF_RT_REG_DWORD,
+                    std::ptr::null_mut(),
+                    (&mut data as *mut u32).cast(),
+                    &mut size,
+                )
+            };
+            (status == ERROR_SUCCESS).then_some(data)
+        }
+
+        fn string(&self, sub: &str, value: &str) -> Option<String> {
+            let mut data = [0u16; 512];
+            let mut size = (data.len() * 2) as u32;
+            // SAFETY: a buffer of `size` bytes for the string.
+            let status = unsafe {
+                RegGetValueW(
+                    self.0,
+                    wide(sub).as_ptr(),
+                    wide(value).as_ptr(),
+                    RRF_RT_REG_SZ,
+                    std::ptr::null_mut(),
+                    data.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return None;
+            }
+            let units = &data[..(size as usize / 2).saturating_sub(1)];
+            Some(String::from_utf16_lossy(units))
+        }
+    }
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: a key this value opened.
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    /// The distributions WSL has registered for this user.
+    fn installed_distributions() -> Vec<String> {
+        let Some(lxss) = Key::open(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss") else {
+            return Vec::new();
+        };
+        let keys: Vec<(String, Option<u32>, Option<String>)> = lxss
+            .subkeys()
+            .into_iter()
+            .map(|guid| {
+                let modern = lxss.dword(&guid, "Modern");
+                let name = lxss.string(&guid, "DistributionName");
+                (guid, modern, name)
+            })
+            .collect();
+        wsl_distributions(keys.iter().map(|(guid, modern, name)| (guid.as_str(), *modern, name.as_deref())))
+    }
+
+    /// Windows' build number, as the registry keeps it.
+    fn build_number() -> Option<u32> {
+        let key = Key::open(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")?;
+        key.string("", "CurrentBuildNumber")?.parse().ok()
+    }
+
+    fn system_directory() -> PathBuf {
+        let mut buffer = [0u16; 260];
+        // SAFETY: a buffer of its length.
+        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if length == 0 || length > buffer.len() {
+            return PathBuf::from(r"C:\Windows\System32");
+        }
+        PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]))
+    }
+}
+
