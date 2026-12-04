@@ -479,9 +479,11 @@ mod tests {
         assert_eq!([base64(b"M"), base64(b"Ma"), base64(b"Man"), base64(b"")], ["TQ==", "TWE=", "TWFu", ""]);
     }
     #[test]
-    fn panes_made_later_choose_among_two_profiles_or_more() {
+    fn new_panes_choose_among_two_profiles_or_more() {
         assert_eq!(start(0, 0, false), Start::Configured);
         assert_eq!(start(1, 0, false), Start::Profile(0));
+        // A restored pane starts the default; any other, the first one of
+        // a new window included, chooses.
         assert_eq!(start(3, 2, true), Start::Profile(2));
         assert_eq!(start(3, 2, false), Start::Choice);
     }
