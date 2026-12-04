@@ -39,6 +39,8 @@ sctk = { package = "smithay-client-toolkit", version = "0.20", default-features 
 notify-rust = { version = "4", default-features = false, features = ["z"] }
 
 [target.'cfg(windows)'.dependencies]
+# The PNG icons of profiles; the font crate's PNG decoder.
+png = "0.18"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

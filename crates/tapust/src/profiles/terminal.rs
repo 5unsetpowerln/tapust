@@ -3,6 +3,8 @@
 //! fragments other programs leave, the WSL distributions among them. This
 //! part reads only text; the Windows module reads the system for it.
 
+use std::path::PathBuf;
+
 use serde_json::Value;
 
 use super::Profile;
@@ -38,7 +40,7 @@ pub struct Candidate {
 impl Candidate {
     /// A profile Windows Terminal generates, whose GUID comes from its name.
     pub fn generated(name: String, program: Program, wsl: Option<String>) -> Candidate {
-        Candidate { guid: v5(&PROFILE_NAMESPACE, &name), profile: Profile { name, program, wsl }, hidden: None }
+        Candidate { guid: v5(&PROFILE_NAMESPACE, &name), profile: Profile { name, program, wsl, icon: None }, hidden: None }
     }
 }
 
@@ -209,6 +211,8 @@ pub fn vs_profiles(instances: &[VsInstance], exists: impl Fn(&str) -> bool, pwsh
         let resolve = |relative: &str| format!("{}\\{relative}", instance.path);
         // An older Visual Studio has no arm64 host tools.
         let host = if arch == "arm64" && !at_least(instance, &[17, 4]) { "x64" } else { arch };
+        // Windows Terminal shows Visual Studio's own icon.
+        let devenv = resolve(r"Common7\IDE\devenv.exe");
         let script = resolve(r"Common7\Tools\VsDevCmd.bat");
         if exists(&script) {
             let line = format!("cmd.exe /k \"{script}\" -startdir=none -arch={arch} -host_arch={host}");
@@ -218,6 +222,7 @@ pub fn vs_profiles(instances: &[VsInstance], exists: impl Fn(&str) -> bool, pwsh
                     name: format!("Developer Command Prompt for VS {suffix}"),
                     program: Program::ShellCommand(line),
                     wsl: None,
+                    icon: Some(PathBuf::from(&devenv)),
                 },
                 hidden,
             });
@@ -241,6 +246,7 @@ pub fn vs_profiles(instances: &[VsInstance], exists: impl Fn(&str) -> bool, pwsh
                     name: format!("Developer PowerShell for VS {suffix}"),
                     program: Program::ShellCommand(line),
                     wsl: None,
+                    icon: Some(PathBuf::from(&devenv)),
                 },
                 hidden,
             });
@@ -272,6 +278,9 @@ pub struct FragmentProfile {
     pub name: Option<String>,
     pub commandline: Option<String>,
     pub hidden: Option<bool>,
+    /// `icon`: a file, or what is not one (Windows Terminal's own pictures,
+    /// an emoji).
+    pub icon: Option<String>,
 }
 
 /// The profiles of a fragment file of `source` (the folder it is in): the
@@ -299,6 +308,7 @@ pub fn fragment_profiles(source: &str, text: &str) -> Vec<FragmentProfile> {
                 name,
                 commandline: string("commandline"),
                 hidden: p.get("hidden").and_then(Value::as_bool),
+                icon: string("icon"),
             })
         })
         .collect()
@@ -323,6 +333,9 @@ pub fn merge_fragment(candidates: &mut Vec<Candidate>, fragment: Vec<FragmentPro
                 if p.hidden.is_some() {
                     c.hidden = p.hidden;
                 }
+                if let Some(icon) = &p.icon {
+                    c.profile.icon = icon_file(icon, expand);
+                }
             }
         } else if let Some(guid) = p.guid {
             match candidates.iter_mut().find(|c| c.guid == guid) {
@@ -336,6 +349,7 @@ pub fn merge_fragment(candidates: &mut Vec<Candidate>, fragment: Vec<FragmentPro
                             name: p.name.unwrap_or_default(),
                             program: Program::ShellCommand(expand(line)),
                             wsl: None,
+                            icon: p.icon.as_deref().and_then(|icon| icon_file(icon, expand)),
                         },
                         hidden: p.hidden,
                     });
@@ -343,6 +357,14 @@ pub fn merge_fragment(candidates: &mut Vec<Candidate>, fragment: Vec<FragmentPro
             }
         }
     }
+}
+
+/// A fragment's icon as a file: an absolute path once its environment
+/// variables are expanded; Windows Terminal's own pictures (ms-appx:) and
+/// emoji are not files tapust can show.
+fn icon_file(icon: &str, expand: &dyn Fn(&str) -> String) -> Option<PathBuf> {
+    let path = PathBuf::from(expand(icon));
+    path.is_absolute().then_some(path)
 }
 
 /// The candidates not hidden, and which of them is the default: the one
@@ -466,12 +488,12 @@ mod tests {
         let mut candidates = vec![
             Candidate {
                 guid: WINDOWS_POWERSHELL,
-                profile: Profile { name: "Windows PowerShell".into(), program: Program::LoginShell, wsl: None },
+                profile: Profile { name: "Windows PowerShell".into(), program: Program::LoginShell, wsl: None, icon: None },
                 hidden: None,
             },
             Candidate {
                 guid: COMMAND_PROMPT,
-                profile: Profile { name: "Command Prompt".into(), program: Program::LoginShell, wsl: None },
+                profile: Profile { name: "Command Prompt".into(), program: Program::LoginShell, wsl: None, icon: None },
                 hidden: None,
             },
         ];
@@ -484,7 +506,7 @@ mod tests {
         let list = r#"{"profiles": {"list": [{"guid": "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}", "name": "Other", "hidden": true}]}}"#;
         let mut candidates = vec![Candidate {
             guid: WINDOWS_POWERSHELL,
-            profile: Profile { name: "Windows PowerShell".into(), program: Program::LoginShell, wsl: None },
+            profile: Profile { name: "Windows PowerShell".into(), program: Program::LoginShell, wsl: None, icon: None },
             hidden: Some(false),
         }];
         merge_fragment(&mut candidates, fragment_profiles("x", list), &expand);

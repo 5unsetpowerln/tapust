@@ -3,8 +3,10 @@
 //! bars as rectangles. Each widget records where it is, so that a click
 //! finds what it hit in the last frame.
 
+use std::sync::Arc;
+
 use mux::PaneId;
-use render::frame::{BOLD, Frame, FrameCell, Grid, Rect, WIDE};
+use render::frame::{BOLD, Frame, FrameCell, Grid, Image, Pixels, Rect, WIDE};
 use term::Rgb;
 
 use crate::config::Config;
@@ -191,6 +193,11 @@ impl Canvas {
         Canvas { frame: Frame::new([0; 4], 255), under: Frame::new([0; 4], 255), cell, hits: Vec::new() }
     }
 
+    /// An image with its top-left corner at (`x`, `y`), over the grids' text.
+    pub fn image(&mut self, x: i32, y: i32, pixels: Arc<Pixels>) {
+        self.frame.images.push(Image { x, y, pixels });
+    }
+
     /// A grid of `cols` x `rows` cells at (`x`, `y`) in a box `pad` pixels
     /// wider on every side, filled with `bg`; returns its index.
     pub fn grid(&mut self, x: i32, y: i32, cols: u16, rows: u16, pad: u32, bg: Color) -> usize {
@@ -356,12 +363,20 @@ pub fn tab_bar(
     ranges
 }
 
-/// A row of a list: its title, a second line, its key label.
+/// A row of a list: its title, a second line, its key label, and its icon
+/// (`list_icon_size` square).
 pub struct Row {
     pub title: String,
     pub subtitle: String,
     pub accel: String,
     pub emphasized: bool,
+    pub icon: Option<Arc<Pixels>>,
+}
+
+/// The side of a list row's icon for cells of `cell` pixels: three
+/// quarters of the row's two lines.
+pub fn list_icon_size(cell: (u32, u32)) -> u32 {
+    (2 * cell.1 * 3 / 4).max(1)
 }
 
 /// A box of `cols` x `rows` cells centered across the window at `top`, as
@@ -425,20 +440,23 @@ fn entry_line(c: &mut Canvas, grid: usize, row: u16, cols: u16, view: EntryView,
 }
 
 /// A list as a widget shows it: its entry, what the entry shows while
-/// empty, the rows that match, the selected one and the first one shown.
+/// empty, the rows that match, the selected one and the first one shown,
+/// and whether the rows keep a column for icons.
 pub struct ListView<'a> {
     pub entry: &'a LineEdit,
     pub placeholder: &'a str,
     pub rows: &'a [Row],
     pub selected: Option<usize>,
     pub scroll: usize,
+    pub icons: bool,
 }
 
-/// The command palette and the tab overview: an entry over the rows that
-/// match it, two lines each, the selected one highlighted. Shows the rows
-/// from `scroll`; returns how many fit.
+/// The command palette, the tab overview and the profile list: an entry
+/// over the rows that match it, two lines each, the selected one
+/// highlighted, each row's icon at its left. Shows the rows from `scroll`;
+/// returns how many fit.
 pub fn list(c: &mut Canvas, size: (u32, u32), view: &ListView, colors: &Colors) -> usize {
-    let ListView { entry, placeholder, rows, selected, scroll } = *view;
+    let ListView { entry, placeholder, rows, selected, scroll, icons } = *view;
     let (cw, ch) = c.cell;
     let cols = ((size.0 / cw).saturating_sub(6)).min(90) as u16;
     let fit = ((size.1 / ch).saturating_sub(8) / 2).clamp(1, 12) as usize;
@@ -447,17 +465,25 @@ pub fn list(c: &mut Canvas, size: (u32, u32), view: &ListView, colors: &Colors) 
     let top = (size.1 / 8) as i32;
     let grid = modal_box(c, size, top, cols, height, colors);
     entry_line(c, grid, 0, cols, EntryView { entry, placeholder, focused: true }, colors);
+    // The icons' column and a blank one after it.
+    let icon_cols = if icons { list_icon_size(c.cell).div_ceil(cw) as u16 + 1 } else { 0 };
+    let text = 1 + icon_cols;
     for (n, row) in rows[scroll..scroll + shown].iter().enumerate() {
         let line = 2 + 2 * n as u16;
         if Some(scroll + n) == selected {
             c.fill(grid, 0, line, cols, colors.selected);
             c.fill(grid, 0, line + 1, cols, colors.selected);
         }
+        if let Some(icon) = row.icon.as_ref().filter(|_| icons) {
+            let (x, y, _, h) = c.cells_rect(grid, 1, line, 1, 2);
+            c.image(x, y + (h as i32 - icon.height as i32) / 2, icon.clone());
+        }
         let accel = width(&row.accel) as u16;
-        let title_cols = cols.saturating_sub(accel + 3);
-        c.text(grid, 1, line, &truncate(&row.title, usize::from(title_cols)), colors.fg, row.emphasized);
+        let title_cols = cols.saturating_sub(accel + 2 + text);
+        c.text(grid, text, line, &truncate(&row.title, usize::from(title_cols)), colors.fg, row.emphasized);
         c.text(grid, cols.saturating_sub(accel + 1), line, &row.accel, colors.dim, false);
-        c.text(grid, 1, line + 1, &truncate(&row.subtitle, usize::from(cols.saturating_sub(2))), colors.dim, false);
+        let subtitle_cols = cols.saturating_sub(1 + text);
+        c.text(grid, text, line + 1, &truncate(&row.subtitle, usize::from(subtitle_cols)), colors.dim, false);
         let r = c.cells_rect(grid, 0, line, cols, 2);
         c.hit(r, Hit::Row(scroll + n));
     }

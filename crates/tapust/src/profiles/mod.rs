@@ -5,8 +5,13 @@
 #[cfg_attr(not(windows), allow(dead_code))]
 mod terminal;
 
+use std::path::PathBuf;
+
 use crate::config::{self, Config};
 use crate::pty::Program;
+
+#[cfg(windows)]
+pub use windows::search_path;
 
 /// A program a new pane can start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +21,8 @@ pub struct Profile {
     /// The WSL distribution the program enters, which takes a Linux
     /// directory to start in.
     pub wsl: Option<String>,
+    /// The file of the profile's icon, when it is not its program's.
+    pub icon: Option<PathBuf>,
 }
 
 impl Profile {
@@ -90,7 +97,7 @@ fn configured(profile: &config::Profile) -> Profile {
         config::Command::Shell(line) => Program::ShellCommand(line.clone()),
         config::Command::Direct(words) => Program::Argv(words.iter().map(Into::into).collect()),
     };
-    Profile { name: profile.name.clone(), program, wsl: None }
+    Profile { name: profile.name.clone(), program, wsl: None, icon: None }
 }
 
 /// Without `profile` lines, Unix panes run the configured command or the
@@ -271,6 +278,7 @@ mod windows {
                     name: "Windows PowerShell".to_owned(),
                     program: powershell(&root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")),
                     wsl: None,
+                    icon: None,
                 },
                 hidden: None,
             },
@@ -280,6 +288,7 @@ mod windows {
                     name: "Command Prompt".to_owned(),
                     program: Program::Argv(vec![root.join(r"System32\cmd.exe").into()]),
                     wsl: None,
+                    icon: None,
                 },
                 hidden: None,
             },
@@ -357,21 +366,29 @@ mod windows {
             .find(|path| Path::new(path).exists())
     }
 
-    /// Whether `exe` is found on PATH (SearchPathW).
+    /// Whether `exe` is found on PATH.
     fn on_path(exe: &str) -> bool {
+        search_path(exe).is_some()
+    }
+
+    /// The program `name` (".exe" added when it has no extension) where
+    /// SearchPathW finds it: the program's directory, the current one, the
+    /// system's, then PATH.
+    pub fn search_path(name: &str) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
         let mut found = [0u16; 260];
-        // SAFETY: a NUL-terminated name and a buffer of its length.
+        // SAFETY: NUL-terminated name and extension, and a buffer of its length.
         let length = unsafe {
             windows_sys::Win32::Storage::FileSystem::SearchPathW(
                 std::ptr::null(),
-                wide(exe).as_ptr(),
-                std::ptr::null(),
+                wide(name).as_ptr(),
+                wide(".exe").as_ptr(),
                 found.len() as u32,
                 found.as_mut_ptr(),
                 std::ptr::null_mut(),
             )
-        };
-        length != 0
+        } as usize;
+        (length != 0 && length < found.len()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&found[..length])))
     }
 
     /// `text` with its %VARIABLES% expanded.
@@ -691,6 +708,7 @@ mod tests {
             name: "Ubuntu".into(),
             program: Program::Argv(vec!["wsl.exe".into(), "-d".into(), "Ubuntu".into(), "--cd".into(), "~".into()]),
             wsl: Some("Ubuntu".into()),
+            icon: None,
         };
         let argv = |program| match program {
             Program::Argv(argv) => argv.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "),
@@ -699,7 +717,7 @@ mod tests {
         assert_eq!(argv(ubuntu.program_in(Some("/home/me"))), "wsl.exe -d Ubuntu --cd /home/me");
         // A Windows directory is not one WSL's --cd takes as is.
         assert_eq!(argv(ubuntu.program_in(Some(r"C:\Users\me"))), "wsl.exe -d Ubuntu --cd ~");
-        let cmd = Profile { name: "cmd".into(), program: Program::Argv(vec!["cmd.exe".into()]), wsl: None };
+        let cmd = Profile { name: "cmd".into(), program: Program::Argv(vec!["cmd.exe".into()]), wsl: None, icon: None };
         assert_eq!(argv(cmd.program_in(Some("/home/me"))), "cmd.exe");
     }
 }

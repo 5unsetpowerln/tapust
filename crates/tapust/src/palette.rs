@@ -481,7 +481,7 @@ mod tests {
     }
 
     fn profile(name: &str, line: &str) -> crate::profiles::Profile {
-        crate::profiles::Profile { name: name.into(), program: crate::pty::Program::ShellCommand(line.into()), wsl: None }
+        crate::profiles::Profile { name: name.into(), program: crate::pty::Program::ShellCommand(line.into()), wsl: None, icon: None }
     }
 
     // Each profile gets a new tab, a split to the right and a split down

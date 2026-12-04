@@ -2370,6 +2370,7 @@ dependencies = [
  "onig",
  "open",
  "parking_lot",
+ "png",
  "serde",
  "serde-saphyr",
  "serde_json",

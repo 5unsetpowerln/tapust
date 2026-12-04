@@ -3277,13 +3277,24 @@ impl Window {
                 d.text_max = ui::dialog(&mut c, g.size, &view, colors);
             }
             Modal::List(list) => {
+                // The profile list shows each profile's icon, where there are any.
+                let size = ui::list_icon_size(c.cell);
+                let profiles = match list.kind {
+                    ListKind::Profiles(_) => crate::profiles::profiles(&self.app.config()).0,
+                    _ => Vec::new(),
+                };
+                let icons: Vec<_> = profiles.iter().map(|p| crate::icon::of(p, size)).collect();
                 let rows: Vec<Row> = list
                     .shown
                     .iter()
                     .map(|&i| {
                         let e = &list.entries[i];
                         let subtitle = if e.action.is_empty() { e.description.clone() } else { e.action.clone() };
-                        Row { title: e.title.clone(), subtitle, accel: e.accel.clone(), emphasized: list.bold == Some(i) }
+                        let icon = match e.run {
+                            Run::ChooseProfile(p) => icons.get(p).cloned().flatten(),
+                            _ => None,
+                        };
+                        Row { title: e.title.clone(), subtitle, accel: e.accel.clone(), emphasized: list.bold == Some(i), icon }
                     })
                     .collect();
                 let placeholder = match list.kind {
@@ -3291,7 +3302,14 @@ impl Window {
                     ListKind::TabOverview => "Search tabs\u{2026}",
                     ListKind::Profiles(_) => "Choose a profile\u{2026}",
                 };
-                let view = ui::ListView { entry: &list.query, placeholder, rows: &rows, selected: Some(list.selected), scroll: list.scroll };
+                let view = ui::ListView {
+                    entry: &list.query,
+                    placeholder,
+                    rows: &rows,
+                    selected: Some(list.selected),
+                    scroll: list.scroll,
+                    icons: icons.iter().any(Option::is_some),
+                };
                 list.fit = ui::list(&mut c, g.size, &view, colors);
                 keep_in_view(list);
             }
