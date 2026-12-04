@@ -21,21 +21,28 @@ type FormatPipelines = (TextureFormat, Arc<Pipelines>);
 
 impl Gpu {
     /// Opens a GPU without a window, so that it can be done on another
-    /// thread while the window is made: a GPU's Vulkan driver, else its
-    /// OpenGL driver, else one that runs on the CPU (lavapipe, llvmpipe).
+    /// thread while the window is made: the first of `BACKENDS` with a GPU,
+    /// else the first adapter that runs on the CPU (lavapipe, llvmpipe,
+    /// WARP).
     ///
     /// `display` is the window system's connection (winit's
     /// `OwnedDisplayHandle`), which wgpu's OpenGL backend needs to present
-    /// to Wayland surfaces; Vulkan does not use it.
+    /// to Wayland surfaces; the others do not use it.
     pub fn new(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> Result<Gpu, String> {
-        let vulkan = request(wgpu::Backends::VULKAN, None);
-        let (instance, adapter) = match vulkan {
-            Some(found) if !on_cpu(&found.1) => found,
-            vulkan => match request(wgpu::Backends::GL, display) {
-                Some(found) if !on_cpu(&found.1) => found,
-                gl => vulkan.or(gl).ok_or("no Vulkan or OpenGL adapter")?,
-            },
-        };
+        let mut display = display;
+        let mut on_cpu_found = None;
+        let mut found = None;
+        for backends in BACKENDS {
+            let display = if backends == wgpu::Backends::GL { display.take() } else { None };
+            match request(backends, display) {
+                Some(gpu) if !on_cpu(&gpu.1) => {
+                    found = Some(gpu);
+                    break;
+                }
+                cpu => on_cpu_found = on_cpu_found.or(cpu),
+            }
+        }
+        let (instance, adapter) = found.or(on_cpu_found).ok_or("no GPU adapter")?;
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("tapust"),
             // Windows as large as the adapter's textures.
@@ -57,6 +64,13 @@ impl Gpu {
         pipelines
     }
 }
+
+/// The backends tried in turn: the platform's own first (Direct3D 12 on
+/// Windows), then Vulkan, then OpenGL.
+#[cfg(windows)]
+const BACKENDS: [wgpu::Backends; 3] = [wgpu::Backends::DX12, wgpu::Backends::VULKAN, wgpu::Backends::GL];
+#[cfg(not(windows))]
+const BACKENDS: [wgpu::Backends; 2] = [wgpu::Backends::VULKAN, wgpu::Backends::GL];
 
 /// The first adapter of `backends`, integrated GPUs before discrete ones.
 fn request(
