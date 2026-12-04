@@ -1022,16 +1022,16 @@ impl Window {
 
     /// What a new pane made from `parent` starts, and whether it waits for
     /// its profile to be chosen: `-e`'s program, the profile the palette
-    /// chose, else as the profiles say (the default for the panes tapust
-    /// starts with), else the configured command.
-    fn start_of(&self, parent: Option<PaneId>, starting: bool) -> (Option<Program>, bool) {
+    /// chose, else as the profiles say (the default for a restored pane),
+    /// else the configured command.
+    fn start_of(&self, parent: Option<PaneId>, restored: bool) -> (Option<Program>, bool) {
         if let Some(argv) = self.app.take_command() {
             return (Some(Program::Argv(argv)), false);
         }
         let (profiles, default) = crate::profiles::profiles(&self.app.config());
         let start = match self.next_profile.take() {
             Some(profile) => crate::profiles::Start::Profile(profile),
-            None => crate::profiles::start(profiles.len(), default, starting),
+            None => crate::profiles::start(profiles.len(), default, restored),
         };
         match start {
             crate::profiles::Start::Configured => (None, false),
@@ -1297,15 +1297,14 @@ impl Window {
                     let (points, cwd) = self.app.origin(parent, inherit_cwd);
                     // A restored pane's directory, while it is still there.
                     let restored = self.app.take_restored_cwd(pane);
-                    // The panes tapust starts with take the default profile.
-                    let starting = restored.is_some() | self.app.take_first();
+                    let is_restored = restored.is_some();
                     let cwd = restored.filter(|dir| dir.is_dir()).unwrap_or(cwd);
                     self.app.set_owner(pane, self);
                     let weak = Rc::downgrade(&self.app);
                     let handler: surface::Handler = Rc::new(move |event| weak.upgrade().is_some_and(|app| app.handle(pane, event)));
                     let scale = self.geometry.borrow().scale;
                     let surface = Surface::new(pane, self.app.config(), points, scale, handler);
-                    let (program, choosing) = self.start_of(parent, starting);
+                    let (program, choosing) = self.start_of(parent, is_restored);
                     let pane_state = Pane {
                         surface,
                         io: None,

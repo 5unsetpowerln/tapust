@@ -71,13 +71,14 @@ pub enum Start {
     Choice,
 }
 
-/// The first pane at start and a pane with one profile start the default
-/// profile; a pane made later chooses among two or more.
-pub fn start(profiles: usize, default: usize, first: bool) -> Start {
+/// A pane with one profile starts it; a new pane, the first one of a new
+/// window included, chooses among two or more. A pane a saved layout
+/// restores starts the default.
+pub fn start(profiles: usize, default: usize, restored: bool) -> Start {
     match profiles {
         0 => Start::Configured,
         1 => Start::Profile(0),
-        _ if first => Start::Profile(default),
+        _ if restored => Start::Profile(default),
         _ => Start::Choice,
     }
 }

@@ -59,8 +59,6 @@ pub struct App {
     /// What the next new pane runs instead of the configured command: `-e`
     /// for the first pane, the editor for Open Configuration in New Window.
     command: RefCell<Option<Vec<OsString>>>,
-    /// The first pane was made: later ones choose their profile.
-    first_made: Cell<bool>,
     config: RefCell<Rc<Config>>,
     /// When the last desktop notification was shown and its hash (ghostty's
     /// last_notification_time and last_notification_digest).
@@ -87,7 +85,6 @@ impl App {
             idle_scheduled: Cell::new(false),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
             command: RefCell::new(command),
-            first_made: Cell::new(false),
             config: RefCell::new(Rc::new(Config::default())),
             last_notification: Cell::new(None),
             gpu: RefCell::new(Some(gpu)),
@@ -334,12 +331,6 @@ impl App {
 
     pub fn take_command(&self) -> Option<Vec<OsString>> {
         self.command.take()
-    }
-
-    /// Whether this is the first pane tapust makes, which starts the default
-    /// profile.
-    pub fn take_first(&self) -> bool {
-        !self.first_made.replace(true)
     }
 
     /// The directory the shell of `pane` reported (OSC 7) as it wrote it: a
