@@ -2364,6 +2364,7 @@ dependencies = [
 name = "tapust"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "flate2",
  "libc",
  "notify-rust",
@@ -2417,6 +2418,7 @@ name = "tapust-setup"
 version = "0.1.0"
 dependencies = [
  "embed-resource",
+ "png",
  "self-replace",
  "windows 0.101.0",
 ]

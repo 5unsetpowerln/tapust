@@ -6,6 +6,8 @@ edition.workspace = true
 
 [build-dependencies]
 embed-resource = "3.0.12"
+# tapust's icon, made in the build as tapust's is.
+png = "0.18"
 
 [target."cfg(windows)".dependencies]
 self-replace = "1.5.1"

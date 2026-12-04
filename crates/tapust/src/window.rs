@@ -399,6 +399,20 @@ fn attributes(title: &str, size: Option<(u32, u32)>, decorated: bool) -> WindowA
         use winit::platform::wayland::WindowAttributesExtWayland;
         attributes = attributes.with_name(theme::APP_ID, "tapust");
     }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXICON, SM_CXSMICON};
+        use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+        use winit::window::Icon;
+        // tapust.exe's icon (build.rs), at the sizes of the title bar and
+        // of the taskbar and Alt+Tab.
+        let icon = |metric| {
+            // SAFETY: GetSystemMetrics only reads a system setting.
+            let side = unsafe { GetSystemMetrics(metric) }.max(16) as u32;
+            Icon::from_resource(1, Some(PhysicalSize::new(side, side))).ok()
+        };
+        attributes = attributes.with_window_icon(icon(SM_CXSMICON)).with_taskbar_icon(icon(SM_CXICON));
+    }
     attributes
 }
 

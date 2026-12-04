@@ -7,6 +7,10 @@
 //! 2. The installer's manifest (setup.manifest) runs it as the user who
 //!    started it: Windows otherwise asks for an administrator to run a
 //!    program named like an installer.
+//! 3. tapust's icon (tapust's build/ico.rs) is the installer's too.
+
+#[path = "../tapust/build/ico.rs"]
+mod ico;
 
 use std::env;
 use std::path::PathBuf;
@@ -35,7 +39,19 @@ fn main() {
     for path in ["crates/term", "crates/mux", "crates/font", "crates/render", "crates/tapust", "Cargo.lock", ".cargo"] {
         println!("cargo:rerun-if-changed={}", workspace.join(path).display());
     }
-    println!("cargo:rerun-if-changed=setup.rc");
     println!("cargo:rerun-if-changed=setup.manifest");
-    embed_resource::compile("setup.rc", embed_resource::NONE).manifest_required().expect("the installer's manifest");
+    // The installer shows tapust's icon too.
+    let svg = workspace.join("assets/tapust.svg");
+    println!("cargo:rerun-if-changed={}", svg.display());
+    println!("cargo:rerun-if-changed=../tapust/build/ico.rs");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let icon = out.join("tapust.ico");
+    ico::write(&svg, &icon);
+    // The installer's manifest is RT_MANIFEST (24), the process's (1). The
+    // resource compilers take forward slashes, which need no escaping.
+    let path = |path: PathBuf| path.display().to_string().replace('\\', "/");
+    let text = format!("1 24 \"{}\"\n1 ICON \"{}\"\n", path(manifest_dir.join("setup.manifest")), path(icon));
+    let rc = out.join("setup.rc");
+    std::fs::write(&rc, text).expect("setup.rc");
+    embed_resource::compile(&rc, embed_resource::NONE).manifest_required().expect("the installer's resources");
 }

@@ -19,8 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, BM_SETSTYLE, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics, IDC_ARROW, IsDialogMessageW,
-    LoadCursorW, MSG, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
+    DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics, HICON, IDC_ARROW, IMAGE_ICON, IsDialogMessageW,
+    LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MSG, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN,
     SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW,
     SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
     WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
@@ -101,11 +102,22 @@ pub fn run(task: Task) {
         let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_PROGRESS_CLASS };
         let _ = InitCommonControlsEx(&controls);
         let Ok(instance) = GetModuleHandleW(None) else { return };
+        // tapust's icon, the installer's icon resource 1 (build.rs), at the
+        // sizes of the taskbar and of the title bar.
+        let icon = |metric| {
+            let side = GetSystemMetrics(metric);
+            // MAKEINTRESOURCE(1): a resource's number in the place of its name.
+            let name = PCWSTR(std::ptr::without_provenance(1));
+            let image = LoadImageW(Some(instance.into()), name, IMAGE_ICON, side, side, LR_DEFAULTCOLOR);
+            image.map(|image| HICON(image.0)).unwrap_or_default()
+        };
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(procedure),
             hInstance: instance.into(),
+            hIcon: icon(SM_CXICON),
+            hIconSm: icon(SM_CXSMICON),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: GetSysColorBrush(COLOR_WINDOW),
             lpszClassName: w!("tapust-setup"),
