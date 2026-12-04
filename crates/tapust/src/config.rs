@@ -93,6 +93,13 @@ pub enum ShowTabBar {
     Never,
 }
 
+/// Which edge of the window the tab bar is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabBarPosition {
+    Top,
+    Bottom,
+}
+
 /// ghostty's window-decoration without `server`: the compositor's
 /// decorations where it draws them, else the ones winit draws; none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +155,8 @@ pub struct Config {
     pub background_opacity_cells: bool,
     pub unfocused_split_opacity: f64,
     pub window_show_tab_bar: ShowTabBar,
+    /// `window-tab-bar-position`, tapust's.
+    pub window_tab_bar_position: TabBarPosition,
     pub window_decoration: Decoration,
     pub window_subtitle: Subtitle,
     pub window_new_tab_position: NewTabPosition,
@@ -208,6 +217,7 @@ impl Default for Config {
             background_opacity_cells: false,
             unfocused_split_opacity: 0.7,
             window_show_tab_bar: ShowTabBar::Auto,
+            window_tab_bar_position: TabBarPosition::Top,
             window_decoration: Decoration::Auto,
             window_subtitle: Subtitle::False,
             window_new_tab_position: NewTabPosition::Current,
@@ -575,6 +585,10 @@ impl Loader<'_> {
             "window-show-tab-bar" => {
                 c.window_show_tab_bar = or_default(value, default.window_show_tab_bar, |v| one_of(v, SHOW_TAB_BAR))?
             }
+            "window-tab-bar-position" => {
+                let parse = |v: &str| one_of(v, TAB_BAR_POSITIONS);
+                c.window_tab_bar_position = or_default(value, default.window_tab_bar_position, parse)?
+            }
             "window-decoration" => {
                 c.window_decoration = match value {
                     None => Decoration::Auto,
@@ -794,6 +808,7 @@ const WINDOW_THEMES: &[(&str, WindowTheme)] = &[
 ];
 const SHOW_TAB_BAR: &[(&str, ShowTabBar)] =
     &[("always", ShowTabBar::Always), ("auto", ShowTabBar::Auto), ("never", ShowTabBar::Never)];
+const TAB_BAR_POSITIONS: &[(&str, TabBarPosition)] = &[("top", TabBarPosition::Top), ("bottom", TabBarPosition::Bottom)];
 const DECORATIONS: &[(&str, Decoration)] =
     &[("auto", Decoration::Auto), ("client", Decoration::Client), ("none", Decoration::None)];
 const SUBTITLES: &[(&str, Subtitle)] = &[("false", Subtitle::False), ("working-directory", Subtitle::WorkingDirectory)];
@@ -824,6 +839,7 @@ fn valid_values(key: &str) -> String {
         "tmux-copy-action" => names(COPY_ACTIONS),
         "window-theme" => names(WINDOW_THEMES),
         "window-show-tab-bar" => names(SHOW_TAB_BAR),
+        "window-tab-bar-position" => names(TAB_BAR_POSITIONS),
         "window-decoration" => names(DECORATIONS),
         "window-subtitle" => names(SUBTITLES),
         "window-new-tab-position" => names(NEW_TAB_POSITIONS),

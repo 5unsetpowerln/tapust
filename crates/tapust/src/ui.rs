@@ -297,9 +297,18 @@ pub fn tab_slots(cols: u16, tabs: usize) -> usize {
 
 /// The tab bar: one row of tabs from the `first`, sharing the window's
 /// whole width, each with its title and a close button; the selected one
-/// in the terminal's background with an accent line, as kitty's tabs.
+/// in the terminal's background with an accent line, as kitty's tabs, on
+/// the edge next to the terminal (the top for a bar at the `bottom`).
 /// Returns each shown tab's index and x range.
-pub fn tab_bar(c: &mut Canvas, y: i32, bar_width: u32, tabs: &[TabLabel], first: usize, colors: &Colors) -> Vec<(usize, (i32, i32))> {
+pub fn tab_bar(
+    c: &mut Canvas,
+    y: i32,
+    bar_width: u32,
+    bottom: bool,
+    tabs: &[TabLabel],
+    first: usize,
+    colors: &Colors,
+) -> Vec<(usize, (i32, i32))> {
     let (cw, ch) = c.cell;
     let cols = (bar_width / cw).max(1) as u16;
     c.hit((0, y, bar_width, ch), Hit::TabBar);
@@ -333,7 +342,8 @@ pub fn tab_bar(c: &mut Canvas, y: i32, bar_width: u32, tabs: &[TabLabel], first:
         c.text(grid, left.max(start + 1), 0, &title, fg, tab.active);
         c.text(grid, start + w - 2, 0, "\u{d7}", colors.dim, false);
         if tab.active {
-            c.rect(x0, y + ch as i32 - 2, px, 2, colors.tab_indicator);
+            let line = if bottom { y } else { y + ch as i32 - 2 };
+            c.rect(x0, line, px, 2, colors.tab_indicator);
         }
         if slot > 0 {
             c.rect(x0, y + 3, 1, ch.saturating_sub(6), colors.border);

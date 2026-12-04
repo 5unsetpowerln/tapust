@@ -27,7 +27,7 @@ use crate::action::Action;
 use crate::app::App;
 use crate::bindings::{Binding, Press, Scroll, key_char};
 use crate::clipboard::{self, Selection as Clip};
-use crate::config::{Command as ConfigCommand, ConfirmClose, Decoration, NewTabPosition, ShowTabBar, Subtitle};
+use crate::config::{Command as ConfigCommand, ConfirmClose, Decoration, NewTabPosition, ShowTabBar, Subtitle, TabBarPosition};
 use crate::edit::{Edit, LineEdit};
 use crate::input;
 use crate::mainloop::{self, Source};
@@ -122,7 +122,9 @@ struct Divider {
 struct Geometry {
     size: (u32, u32),
     scale: f64,
+    /// The tab bar's height, 0 when it is hidden, and its top.
     tab_bar: u32,
+    tab_bar_y: i32,
     area: (i32, i32, u32, u32),
     panes: Vec<(PaneId, (i32, i32, u32, u32))>,
     dividers: Vec<Divider>,
@@ -1558,8 +1560,12 @@ impl Window {
             return;
         };
         let bar = if self.tab_bar_shown() { self.app.ui_cell(scale).1 } else { 0 };
-        let area = (0, bar as i32, size.0, size.1.saturating_sub(bar));
-        let mut geometry = Geometry { size, scale, tab_bar: bar, area, ..Geometry::default() };
+        let (bar_y, area_y) = match self.app.config().window_tab_bar_position {
+            TabBarPosition::Top => (0, bar as i32),
+            TabBarPosition::Bottom => (size.1.saturating_sub(bar) as i32, 0),
+        };
+        let area = (0, area_y, size.0, size.1.saturating_sub(bar));
+        let mut geometry = Geometry { size, scale, tab_bar: bar, tab_bar_y: bar_y, area, ..Geometry::default() };
         let (tree, zoomed, id) = {
             let st = self.state.borrow();
             let index = st.session.current();
@@ -2704,12 +2710,12 @@ impl Window {
                     return true;
                 }
                 *dragging = true;
-                let (bar, size) = {
+                let (bar, bar_y, size) = {
                     let g = self.geometry.borrow();
-                    (g.tab_bar, g.size)
+                    (f64::from(g.tab_bar), f64::from(g.tab_bar_y), g.size)
                 };
-                let margin = f64::from(bar.max(self.app.ui_cell(1.0).1)) * 2.0;
-                *out = at.1 < -margin || at.1 > f64::from(bar) + margin || at.0 < -margin || at.0 > f64::from(size.0) + margin;
+                let margin = bar.max(f64::from(self.app.ui_cell(1.0).1)) * 2.0;
+                *out = at.1 < bar_y - margin || at.1 > bar_y + bar + margin || at.0 < -margin || at.0 > f64::from(size.0) + margin;
                 if !*out {
                     // The tab goes where the pointer is among the tabs shown.
                     let id = *id;
@@ -3225,7 +3231,8 @@ impl Window {
             }
             first = first.min(tabs.len().saturating_sub(shown));
             self.tab_scroll.set((first, active_id));
-            *self.tab_ranges.borrow_mut() = ui::tab_bar(&mut c, 0, g.size.0, &tabs, first, colors);
+            let bottom = self.app.config().window_tab_bar_position == TabBarPosition::Bottom;
+            *self.tab_ranges.borrow_mut() = ui::tab_bar(&mut c, g.tab_bar_y, g.size.0, bottom, &tabs, first, colors);
         }
         if let Some((text, _)) = self.toasts.borrow().last() {
             ui::toast(&mut c, g.size, text, colors);
