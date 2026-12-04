@@ -202,7 +202,7 @@ fn line_column(text: &[u8], at: usize) -> (usize, usize) {
 
 /// JSONC as JSON: its comments and trailing commas become spaces, which
 /// leave the rest where it was for the lines and columns of the errors.
-fn jsonc_to_json(text: &str) -> String {
+pub(crate) fn jsonc_to_json(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = b.to_vec();
     let blank = |out: &mut Vec<u8>, from: usize, to: usize| {

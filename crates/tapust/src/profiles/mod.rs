@@ -1,7 +1,9 @@
 //! Profiles, the programs a new pane can start: the configuration's
-//! `profile` lines or, without them, on Windows the shells found there
-//! (PowerShell, the command interpreter and each WSL distribution), as
-//! Windows Terminal offers them.
+//! `profile` lines or, without them, on Windows the profiles Windows
+//! Terminal offers, found as it finds them (terminal.rs).
+
+#[cfg_attr(not(windows), allow(dead_code))]
+mod terminal;
 
 use crate::config::{self, Config};
 use crate::pty::Program;
@@ -247,27 +249,44 @@ mod windows {
     };
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
+    use super::terminal::{self, COMMAND_PROMPT, Candidate, WINDOWS_POWERSHELL};
     use super::{POWERSHELL_INTEGRATION, Profile, Pwsh, pwsh, pwsh_version, rank_pwsh, wsl_distributions};
     use crate::pty::Program;
 
-    /// Windows Terminal's profiles in its order: Windows PowerShell and the
-    /// Command Prompt (defaults.json), the PowerShell 7s, then the WSL
-    /// distributions. The default is the best PowerShell 7, else Windows
+    /// Windows Terminal's profiles in its order (CascadiaSettingsSerialization):
+    /// Windows PowerShell and the Command Prompt (defaults.json); the
+    /// generators' profiles, PowerShell 7s, WSL distributions, Visual Studio's
+    /// developer shells and SSH hosts (Azure Cloud Shell is a connection of
+    /// Windows Terminal's own, not a program); then the JSON fragments other
+    /// programs leave, where WSL lists its distributions now. Hidden ones
+    /// are left out. The default is the best PowerShell 7, else Windows
     /// PowerShell.
     pub(super) fn find() -> (Vec<Profile>, usize) {
-        let powershell = |name: String, exe: &Path| Profile { name, program: Program::Argv(powershell_argv(exe)), wsl: None };
+        let powershell = |exe: &Path| Program::Argv(powershell_argv(exe));
         let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
-        let mut profiles = vec![
-            powershell("Windows PowerShell".to_owned(), &root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")),
-            Profile {
-                name: "Command Prompt".to_owned(),
-                program: Program::Argv(vec![root.join(r"System32\cmd.exe").into()]),
-                wsl: None,
+        let mut candidates = vec![
+            Candidate {
+                guid: WINDOWS_POWERSHELL,
+                profile: Profile {
+                    name: "Windows PowerShell".to_owned(),
+                    program: powershell(&root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")),
+                    wsl: None,
+                },
+                hidden: None,
+            },
+            Candidate {
+                guid: COMMAND_PROMPT,
+                profile: Profile {
+                    name: "Command Prompt".to_owned(),
+                    program: Program::Argv(vec![root.join(r"System32\cmd.exe").into()]),
+                    wsl: None,
+                },
+                hidden: None,
             },
         ];
         let ranked = rank_pwsh(pwsh_installs());
-        let default = if ranked.is_empty() { 0 } else { profiles.len() };
-        profiles.extend(ranked.iter().map(|(name, exe)| powershell(name.clone(), exe)));
+        let default = ranked.first().map_or(WINDOWS_POWERSHELL, |(name, _)| terminal::v5(&terminal::PROFILE_NAMESPACE, name));
+        candidates.extend(ranked.iter().map(|(name, exe)| Candidate::generated(name.clone(), powershell(exe), None)));
         // wsl.exe from the system directory, so that no other one on PATH
         // stands in for it; --cd takes a Linux directory from build 19041.
         let wsl = system_directory().join("wsl.exe");
@@ -277,9 +296,105 @@ mod windows {
             if cd {
                 argv.extend(["--cd".into(), "~".into()]);
             }
-            profiles.push(Profile { name: distribution.clone(), program: Program::Argv(argv), wsl: Some(distribution) });
+            candidates.push(Candidate::generated(distribution.clone(), Program::Argv(argv), Some(distribution)));
         }
-        (profiles, default)
+        let instances = terminal::vs_instances(&vswhere());
+        candidates.extend(terminal::vs_profiles(&instances, |path| Path::new(path).exists(), on_path("pwsh.exe")));
+        if let Some(ssh) = ssh_exe() {
+            for config in [r"%ProgramData%\ssh\ssh_config", r"%UserProfile%\.ssh\config"] {
+                let text = std::fs::read(expand(config)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                candidates.extend(terminal::ssh_hosts(&text).iter().map(|host| terminal::ssh_profile(&ssh, host)));
+            }
+        }
+        for folder in [env_dir("LOCALAPPDATA"), env_dir("ProgramData")].into_iter().flatten() {
+            for (source, files) in fragments(&folder.join(r"Microsoft\Windows Terminal\Fragments")) {
+                for text in files {
+                    terminal::merge_fragment(&mut candidates, terminal::fragment_profiles(&source, &text), &expand);
+                }
+            }
+        }
+        terminal::shown(candidates, default)
+    }
+
+    /// The fragment folders under `root` in the order the file system lists
+    /// them, each with its `.json` files' text.
+    fn fragments(root: &Path) -> Vec<(String, Vec<String>)> {
+        let Ok(folders) = std::fs::read_dir(root) else { return Vec::new() };
+        folders
+            .flatten()
+            .filter(|f| f.path().is_dir())
+            .map(|folder| {
+                let files = std::fs::read_dir(folder.path()).into_iter().flatten().flatten();
+                let json = files
+                    .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
+                    .filter_map(|f| std::fs::read(f.path()).ok())
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .collect();
+                (folder.file_name().to_string_lossy().into_owned(), json)
+            })
+            .collect()
+    }
+
+    /// vswhere's JSON of the Visual Studio instances Windows Terminal's
+    /// setup query enumerates (every product, previews included), or none.
+    fn vswhere() -> String {
+        use std::os::windows::process::CommandExt;
+        let Some(dir) = env_dir("ProgramFiles(x86)") else { return String::new() };
+        let exe = dir.join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+        let mut command = std::process::Command::new(exe);
+        command.args(["-products", "*", "-prerelease", "-format", "json", "-utf8"]);
+        // A console program started from a GUI one opens no console window.
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        command.output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default()
+    }
+
+    /// OpenSSH's ssh.exe where Windows Terminal looks: the optional feature's,
+    /// then the MSI's in Program Files and Program Files (x86).
+    fn ssh_exe() -> Option<String> {
+        [r"%SystemRoot%\System32\OpenSSH\ssh.exe", r"%ProgramFiles%\OpenSSH\ssh.exe", r"%ProgramFiles(x86)%\OpenSSH\ssh.exe"]
+            .into_iter()
+            .map(expand)
+            .find(|path| Path::new(path).exists())
+    }
+
+    /// Whether `exe` is found on PATH (SearchPathW).
+    fn on_path(exe: &str) -> bool {
+        let mut found = [0u16; 260];
+        // SAFETY: a NUL-terminated name and a buffer of its length.
+        let length = unsafe {
+            windows_sys::Win32::Storage::FileSystem::SearchPathW(
+                std::ptr::null(),
+                wide(exe).as_ptr(),
+                std::ptr::null(),
+                found.len() as u32,
+                found.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        length != 0
+    }
+
+    /// `text` with its %VARIABLES% expanded.
+    fn expand(text: &str) -> String {
+        let source = wide(text);
+        let mut out = vec![0u16; 1024];
+        loop {
+            // SAFETY: a NUL-terminated source and a buffer of its length.
+            let needed = unsafe {
+                windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW(
+                    source.as_ptr(),
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                )
+            } as usize;
+            if needed == 0 {
+                return text.to_owned();
+            }
+            if needed <= out.len() {
+                return String::from_utf16_lossy(&out[..needed - 1]);
+            }
+            out.resize(needed, 0);
+        }
     }
 
     fn env_dir(name: &str) -> Option<PathBuf> {
