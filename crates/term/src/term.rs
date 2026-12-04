@@ -1035,7 +1035,7 @@ impl Term {
         let path = if url.is_empty() {
             None
         } else {
-            match parse_cwd(url, local_hostname()) {
+            match parse_cwd(url, local_hostname(), cfg!(windows)) {
                 Some(path) => Some(path),
                 None => return,
             }
@@ -2185,8 +2185,10 @@ fn parse_osc777(data: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// The path of an OSC 7 URL: `file://host/path` (percent-decoded) or
-/// `kitty-shell-cwd://host/path` (raw), only for this host or localhost.
-fn parse_cwd(s: &[u8], hostname: &str) -> Option<String> {
+/// `kitty-shell-cwd://host/path` (raw), only for this host or localhost. On
+/// `windows`, host names compare without case, and a shell's
+/// `file://host/C:/dir` is the drive's path with Windows' separators.
+fn parse_cwd(s: &[u8], hostname: &str, windows: bool) -> Option<String> {
     let (rest, raw) = match (s.strip_prefix(b"file://"), s.strip_prefix(b"kitty-shell-cwd://")) {
         (Some(rest), _) => (rest, false),
         (_, Some(rest)) => (rest, true),
@@ -2194,12 +2196,22 @@ fn parse_cwd(s: &[u8], hostname: &str) -> Option<String> {
     };
     let slash = rest.iter().position(|&b| b == b'/')?;
     let host = String::from_utf8(percent_decode(&rest[..slash])).ok()?;
-    if host != "localhost" && host != hostname {
+    let local = if windows { host.eq_ignore_ascii_case(hostname) } else { host == hostname };
+    if host != "localhost" && !local {
         return None;
     }
     let path = &rest[slash..];
     let path = if raw { path.to_vec() } else { percent_decode(path) };
-    Some(String::from_utf8_lossy(&path).into_owned())
+    let path = String::from_utf8_lossy(&path).into_owned();
+    Some(if windows { drive_path(&path).unwrap_or(path) } else { path })
+}
+
+/// `/C:/dir` as `C:\dir`.
+fn drive_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix('/')?;
+    let mut chars = rest.chars();
+    let (drive, colon) = (chars.next()?, chars.next()?);
+    (drive.is_ascii_alphabetic() && colon == ':').then(|| rest.replace('/', "\\"))
 }
 
 fn percent_decode(s: &[u8]) -> Vec<u8> {
@@ -2220,10 +2232,14 @@ fn percent_decode(s: &[u8]) -> Vec<u8> {
     out
 }
 
-/// gethostname(2), as ghostty's isLocal compares OSC 7 hosts with it.
+/// gethostname(2), as ghostty's isLocal compares OSC 7 hosts with it; on
+/// Windows, the computer's name.
 fn local_hostname() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
+        if cfg!(windows) {
+            return std::env::var("COMPUTERNAME").unwrap_or_default();
+        }
         std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim_end().to_owned()).unwrap_or_default()
     })
 }
@@ -2254,3 +2270,4 @@ fn decode_hex(hex: &[u8]) -> Option<Vec<u8>> {
     }
     hex.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect()
 }
+
