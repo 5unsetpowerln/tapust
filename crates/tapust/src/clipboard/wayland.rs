@@ -39,13 +39,7 @@ use sctk::seat::pointer::{PointerData, PointerEvent, PointerEventKind, PointerHa
 use sctk::seat::{Capability, SeatHandler, SeatState};
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
-/// Which selection: the clipboard, or the primary selection that selecting
-/// text sets and the middle button pastes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Selection {
-    Clipboard,
-    Primary,
-}
+use super::Selection;
 
 /// The text types offered and taken, best first; `text/plain` without a
 /// charset is taken only when no other is offered.
