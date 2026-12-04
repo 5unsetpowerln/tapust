@@ -3599,7 +3599,7 @@ mod tests {
             }
         }
 
-        /// With window-tab-bar-position = bottom, the panes start at the top,
+        /// With tab-bar-position = bottom, the panes start at the top,
         /// the tab bar is under them, and a click on its first tab selects it.
         #[test]
         #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
@@ -3613,7 +3613,7 @@ mod tests {
             let mut tapust = Tapust::start(COMMAND, None);
             let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory")).join("tapust/config");
             let text = std::fs::read_to_string(&config).expect("the configuration");
-            std::fs::write(&config, format!("{text}window-tab-bar-position = bottom\n")).expect("the configuration");
+            std::fs::write(&config, format!("{text}tab-bar-position = bottom\n")).expect("the configuration");
             tapust.app().reload_config();
             let win = first_window(&tapust);
             let first = win.state.borrow().session.active_pane();
