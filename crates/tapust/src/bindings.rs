@@ -640,6 +640,7 @@ pub(crate) mod tests {
         assert_eq!(binding(press(named(NamedKey::ArrowDown), ctrl_shift())), Some(NEXT_PROMPT));
         assert_eq!(binding(press(ch("A"), ctrl_shift())), Some(Binding::SelectAll));
         assert_eq!(binding(press(ch("F"), ctrl_shift())), Some(Binding::StartSearch));
+        assert_eq!(binding(press(ch("N"), ctrl_shift())), Some(Binding::NewWindow));
         assert_eq!(binding(press(ch("P"), ctrl_shift())), Some(Binding::ToggleCommandPalette));
         assert_eq!(binding(press(ch("p"), CTRL)), None);
         assert_eq!(binding(press(named(NamedKey::PageUp), M::empty())), None);

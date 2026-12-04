@@ -501,6 +501,18 @@ mod tests {
         assert_eq!(entries[3].action, "two.exe -x");
     }
 
+    // A whole word ranks before a word it starts: "new window" runs New
+    // Window, not New Tab: Windows PowerShell, and New Window shows its key.
+    #[test]
+    fn a_whole_word_ranks_before_the_words_it_starts() {
+        let mut entries = commands();
+        entries.extend(profile_commands(&[profile("Windows PowerShell", "powershell.exe"), profile("Cmd", "cmd.exe")]));
+        let entries = sorted(entries);
+        assert_eq!(titles(&entries, "new window")[0], "New Window");
+        assert_eq!(titles(&entries, "new windows")[0], "New Tab: Windows PowerShell");
+        assert_eq!(entry("New Window").accel, "Shift+Ctrl+N");
+    }
+
     // The list numbers the first nine profiles for Ctrl and the number.
     #[test]
     fn the_profile_list_numbers_nine_profiles() {
