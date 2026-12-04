@@ -208,3 +208,25 @@ fn cf_html(html: &str) -> String {
     )
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_gets_crlf_line_endings_once() {
+        assert_eq!(crlf("a\nb\r\nc\n"), "a\r\nb\r\nc\r\n");
+    }
+
+    // The offsets point at the document and at the fragment in it.
+    #[test]
+    fn the_html_format_tells_where_the_fragment_is() {
+        let doc = cf_html("<div>x</div>");
+        let field = |name: &str| -> usize {
+            let at = doc.find(name).unwrap() + name.len() + 1;
+            doc[at..at + 10].parse().unwrap()
+        };
+        assert_eq!(&doc[field("StartFragment")..field("EndFragment")], "<div>x</div>");
+        assert!(doc[field("StartHTML")..].starts_with("<html>"));
+        assert_eq!(field("EndHTML"), doc.len());
+    }
+}
