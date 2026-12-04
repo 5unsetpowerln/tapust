@@ -116,7 +116,9 @@ pub enum Effect {
     /// takes the parent's font size (ghostty's window-inherit-font-size).
     /// With `inherit_cwd` (`-c "#{pane_current_path}"`) it starts in the
     /// parent's current directory, else in the session's default directory.
-    Spawn { pane: PaneId, parent: Option<PaneId>, inherit_cwd: bool },
+    /// `split` tells a pane split from `parent` from the first pane of a
+    /// window.
+    Spawn { pane: PaneId, parent: Option<PaneId>, inherit_cwd: bool, split: bool },
     /// `resize-pane`: move the divider nearest to `pane` with that
     /// orientation by `cells` cells (negative is left or up), as ghostty's
     /// resize_split does with pixels; the GUI answers with [`Session::resize_split`].
@@ -401,8 +403,8 @@ pub struct Session {
     dead: bool,
     /// The active pane when the session died.
     last_active: PaneId,
-    /// Panes created by the running operation, with `parent` and `inherit_cwd`.
-    spawned: Vec<(PaneId, Option<PaneId>, bool)>,
+    /// The [`Effect::Spawn`] of each pane the running operation created.
+    spawned: Vec<Effect>,
     /// Write effects of the running operation.
     writes: Vec<Effect>,
 }

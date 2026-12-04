@@ -33,6 +33,7 @@ use crate::input;
 use crate::mainloop::{self, Source};
 use crate::mouse;
 use crate::palette::{self, Run};
+use crate::profiles::Profile;
 use crate::pty::{ChildExit, PaneIo, Program, Pty};
 use crate::surface::{self, Button, Event, Surface};
 use crate::theme;
@@ -65,6 +66,8 @@ pub struct Pane {
     /// What the pane runs instead of the configured command: `-e`'s
     /// program, or its profile's.
     program: Option<Program>,
+    /// The profile the pane started, which a split of it may start too.
+    profile: Option<Profile>,
     /// The pane waits for its profile to be chosen, with the size it got
     /// meanwhile, if any.
     choosing: Option<Option<TermSize>>,
@@ -902,6 +905,7 @@ impl Window {
             let st = &mut *st;
             let Some(p) = st.panes.get_mut(&pane) else { return };
             p.program = Some(profile.program_in(p.pwd.as_deref()));
+            p.profile = Some(profile.clone());
             if let Some(Some((cols, rows, cell))) = p.choosing.take() {
                 self.spawn(st, pane, cols, rows, cell);
             }
@@ -1021,26 +1025,32 @@ impl Window {
         self.queue_geometry();
     }
 
-    /// What a new pane made from `parent` starts, and whether it waits for
-    /// its profile to be chosen: `-e`'s program, the profile the palette
-    /// chose, else as the profiles say (the default for a restored pane),
-    /// else the configured command.
-    fn start_of(&self, parent: Option<PaneId>, restored: bool) -> (Option<Program>, bool) {
+    /// What a new pane made from `parent` (by splitting it, with `split`)
+    /// starts, the profile that is, and whether it waits for its profile to
+    /// be chosen: `-e`'s program, the profile the palette chose, with
+    /// split-inherit-profile the profile of the pane split, else as the
+    /// profiles say (the default for a restored pane), else the configured
+    /// command.
+    fn start_of(&self, parent: Option<PaneId>, restored: bool, split: bool) -> (Option<Program>, Option<Profile>, bool) {
         if let Some(argv) = self.app.take_command() {
-            return (Some(Program::Argv(argv)), false);
+            return (Some(Program::Argv(argv)), None, false);
         }
-        let (profiles, default) = crate::profiles::profiles(&self.app.config());
-        let start = match self.next_profile.take() {
-            Some(profile) => crate::profiles::Start::Profile(profile),
-            None => crate::profiles::start(profiles.len(), default, restored),
+        let config = self.app.config();
+        let (profiles, default) = crate::profiles::profiles(&config);
+        let inherited = (split && config.split_inherit_profile)
+            .then(|| parent.and_then(|parent| self.state.borrow().panes.get(&parent)?.profile.clone()))
+            .flatten();
+        let profile = match (self.next_profile.take(), inherited) {
+            (Some(i), _) => profiles.get(i).cloned(),
+            (None, Some(profile)) => Some(profile),
+            (None, None) => match crate::profiles::start(profiles.len(), default, restored) {
+                crate::profiles::Start::Configured => None,
+                crate::profiles::Start::Profile(i) => profiles.get(i).cloned(),
+                crate::profiles::Start::Choice => return (None, None, true),
+            },
         };
-        match start {
-            crate::profiles::Start::Configured => (None, false),
-            crate::profiles::Start::Profile(i) => {
-                (profiles.get(i).map(|p| p.program_in(self.app.reported_dir(parent).as_deref())), false)
-            }
-            crate::profiles::Start::Choice => (None, true),
-        }
+        let program = profile.as_ref().map(|p| p.program_in(self.app.reported_dir(parent).as_deref()));
+        (program, profile, false)
     }
 
     /// Starts the pane's program in a `cols` x `rows` terminal of `cell`
@@ -1294,7 +1304,7 @@ impl Window {
     pub fn apply(self: &Rc<Self>, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
-                Effect::Spawn { pane, parent, inherit_cwd } => {
+                Effect::Spawn { pane, parent, inherit_cwd, split } => {
                     let (points, cwd) = self.app.origin(parent, inherit_cwd);
                     // A restored pane's directory, while it is still there.
                     let restored = self.app.take_restored_cwd(pane);
@@ -1305,12 +1315,13 @@ impl Window {
                     let handler: surface::Handler = Rc::new(move |event| weak.upgrade().is_some_and(|app| app.handle(pane, event)));
                     let scale = self.geometry.borrow().scale;
                     let surface = Surface::new(pane, self.app.config(), points, scale, handler);
-                    let (program, choosing) = self.start_of(parent, is_restored);
+                    let (program, profile, choosing) = self.start_of(parent, is_restored, split);
                     let pane_state = Pane {
                         surface,
                         io: None,
                         cwd,
                         program,
+                        profile,
                         choosing: choosing.then_some(None),
                         title: String::new(),
                         title_override: None,

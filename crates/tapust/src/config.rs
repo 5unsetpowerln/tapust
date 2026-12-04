@@ -167,6 +167,9 @@ pub struct Config {
     pub profiles: Vec<Profile>,
     /// `default-profile`, tapust's: the profile chosen until another is.
     pub default_profile: Option<String>,
+    /// `split-inherit-profile`, tapust's: a split starts the profile of the
+    /// pane it splits instead of asking for one.
+    pub split_inherit_profile: bool,
     pub working_directory: WorkingDirectory,
     pub copy_on_select: CopyOnSelect,
     pub confirm_close_surface: ConfirmClose,
@@ -217,6 +220,7 @@ impl Default for Config {
             command: None,
             profiles: Vec::new(),
             default_profile: None,
+            split_inherit_profile: false,
             // Windows Terminal starts its profiles in %USERPROFILE%; a
             // program started from the Start menu has no directory of the
             // user's to inherit.
@@ -520,6 +524,7 @@ impl Loader<'_> {
                 }
             },
             "default-profile" => c.default_profile = optional(value, |v| Ok(v.to_owned()))?,
+            "split-inherit-profile" => c.split_inherit_profile = flag(value, default.split_inherit_profile)?,
             "working-directory" => {
                 c.working_directory = or_default(value, default.working_directory, working_directory)?
             }

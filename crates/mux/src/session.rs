@@ -93,11 +93,7 @@ impl Session {
         for pane in before.difference(&after) {
             effects.push(Effect::Destroy { pane: *pane });
         }
-        for (pane, parent, inherit_cwd) in spawned {
-            if after.contains(&pane) {
-                effects.push(Effect::Spawn { pane, parent, inherit_cwd });
-            }
-        }
+        effects.extend(spawned.into_iter().filter(|e| matches!(e, Effect::Spawn { pane, .. } if after.contains(pane))));
         effects.append(&mut self.writes);
         if self.dead {
             // session_destroy: the name is free again and the client's
@@ -161,7 +157,7 @@ impl Session {
         w.panes[0].active_point = point.get();
         point.set(point.get().wrapping_add(1));
         self.winlinks.insert(idx, w);
-        self.spawned.push((id, parent, inherit_cwd));
+        self.spawned.push(Effect::Spawn { pane: id, parent, inherit_cwd, split: false });
     }
 
     /// A window at `idx` shaped as `tree`, with a new pane for each leaf,
@@ -182,7 +178,7 @@ impl Session {
         w.panes[0].active_point = point.get();
         point.set(point.get().wrapping_add(1));
         self.winlinks.insert(idx, w);
-        self.spawned.extend(made[first..].iter().map(|&id| (id, None, false)));
+        self.spawned.extend(made[first..].iter().map(|&pane| Effect::Spawn { pane, parent: None, inherit_cwd: false, split: false }));
     }
 
     /// winlink_shuffle_up: frees index `idx` by moving the windows from
@@ -463,7 +459,7 @@ impl Session {
         w.add_pane(pane, wp, side, full);
         w.set_active(id, point);
         w.pop_zoom(point);
-        self.spawned.push((id, Some(wp), cwd_of_active));
+        self.spawned.push(Effect::Spawn { pane: id, parent: Some(wp), inherit_cwd: cwd_of_active, split: true });
         Ok(())
     }
 
