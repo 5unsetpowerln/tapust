@@ -465,3 +465,123 @@ mod windows {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PowerShell's -EncodedCommand takes standard base64 of UTF-16LE, as
+    /// in its help: "dir" is ZABpAHIA.
+    #[test]
+    fn base64_as_encoded_commands_take_it() {
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        assert_eq!(base64(&utf16("dir")), "ZABpAHIA");
+        assert_eq!([base64(b"M"), base64(b"Ma"), base64(b"Man"), base64(b"")], ["TQ==", "TWE=", "TWFu", ""]);
+    }
+    #[test]
+    fn panes_made_later_choose_among_two_profiles_or_more() {
+        assert_eq!(start(0, 0, false), Start::Configured);
+        assert_eq!(start(1, 0, false), Start::Profile(0));
+        assert_eq!(start(3, 2, true), Start::Profile(2));
+        assert_eq!(start(3, 2, false), Start::Choice);
+    }
+
+    /// Windows Terminal's order: a higher major version first, then fewer
+    /// and lesser flags (a native install before x86's and a preview), then
+    /// the installs of unknown version; the best is plainly "PowerShell".
+    #[test]
+    fn powershell_7s_rank_and_are_named_as_windows_terminal_does() {
+        let at = |major, flags, path: &str| Pwsh { major, flags, path: path.into() };
+        let found = vec![
+            at(0, pwsh::SCOOP, "scoop"),
+            at(7, pwsh::TRADITIONAL | pwsh::PREVIEW, "pf/7-preview"),
+            at(6, pwsh::TRADITIONAL, "pf/6"),
+            at(0, pwsh::STORE, "store"),
+            at(7, pwsh::TRADITIONAL | pwsh::WOW_X86, "x86/7"),
+            at(0, pwsh::DOTNET, "dotnet"),
+            at(7, pwsh::TRADITIONAL, "pf/7"),
+            at(0, pwsh::STORE | pwsh::PREVIEW, "store-preview"),
+        ];
+        let ranked: Vec<(String, String)> =
+            rank_pwsh(found).into_iter().map(|(name, path)| (name, path.display().to_string())).collect();
+        let expected = [
+            ("PowerShell", "pf/7"),
+            ("PowerShell 7 (x86)", "x86/7"),
+            ("PowerShell 7 Preview", "pf/7-preview"),
+            ("PowerShell Core 6", "pf/6"),
+            ("PowerShell (msix)", "store"),
+            ("PowerShell (scoop)", "scoop"),
+            ("PowerShell (dotnet global)", "dotnet"),
+            ("PowerShell Preview (msix)", "store-preview"),
+        ];
+        assert_eq!(ranked, expected.map(|(n, p)| (n.to_owned(), p.to_owned())));
+        assert_eq!(rank_pwsh(Vec::new()), Vec::new());
+    }
+
+    #[test]
+    fn powershell_directories_name_their_version() {
+        assert_eq!(pwsh_version("7"), Some((7, false)));
+        assert_eq!(pwsh_version("7-preview"), Some((7, true)));
+        assert_eq!(pwsh_version("7.4"), Some((7, false)));
+        assert_eq!(pwsh_version("preview"), None);
+    }
+
+    /// The Lxss key's distributions, without the ones not for users.
+    #[test]
+    fn wsl_lists_the_distributions_for_users() {
+        let guid = |n: u8| format!("{{{n:08x}-0000-0000-0000-000000000000}}");
+        let (a, b, c, d, e, f) = (guid(1), guid(2), guid(3), guid(4), guid(5), guid(6));
+        let keys = [
+            (a.as_str(), None, Some("Ubuntu")),
+            ("AppxInstallerCache", None, Some("NotADistribution")),
+            (b.as_str(), Some(1), Some("Modern")),
+            (c.as_str(), Some(0), Some("docker-desktop-data")),
+            (d.as_str(), None, Some("rancher-desktop")),
+            (e.as_str(), None, None),
+            (f.as_str(), Some(0), Some("Debian")),
+        ];
+        assert_eq!(wsl_distributions(keys), ["Ubuntu", "Debian"]);
+    }
+
+    #[test]
+    fn configured_profiles_keep_their_order_and_the_named_default() {
+        let config = |text: &str| {
+            let mut c = Config::default();
+            for line in text.lines() {
+                let (key, value) = line.split_once(" = ").unwrap();
+                match key {
+                    "profile" => {
+                        let (name, line) = value.split_once(" = ").unwrap();
+                        c.profiles.push(config::Profile { name: name.into(), command: config::Command::Shell(line.into()) });
+                    }
+                    _ => c.default_profile = Some(value.into()),
+                }
+            }
+            c
+        };
+        let (list, default) = profiles(&config("profile = a = x\nprofile = b = y"));
+        let names: Vec<_> = list.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!((names, default), (vec!["a", "b"], 0));
+        assert_eq!(list[1].program, Program::ShellCommand("y".into()));
+        assert_eq!(profiles(&config("profile = a = x\nprofile = b = y\ndefault-profile = b")).1, 1);
+        // An unknown default falls back to the first.
+        assert_eq!(profiles(&config("profile = a = x\ndefault-profile = z")).1, 0);
+    }
+
+    #[test]
+    fn wsl_profiles_start_in_the_reported_linux_directory() {
+        let ubuntu = Profile {
+            name: "Ubuntu".into(),
+            program: Program::Argv(vec!["wsl.exe".into(), "-d".into(), "Ubuntu".into(), "--cd".into(), "~".into()]),
+            wsl: Some("Ubuntu".into()),
+        };
+        let argv = |program| match program {
+            Program::Argv(argv) => argv.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(argv(ubuntu.program_in(Some("/home/me"))), "wsl.exe -d Ubuntu --cd /home/me");
+        // A Windows directory is not one WSL's --cd takes as is.
+        assert_eq!(argv(ubuntu.program_in(Some(r"C:\Users\me"))), "wsl.exe -d Ubuntu --cd ~");
+        let cmd = Profile { name: "cmd".into(), program: Program::Argv(vec!["cmd.exe".into()]), wsl: None };
+        assert_eq!(argv(cmd.program_in(Some("/home/me"))), "cmd.exe");
+    }
+}

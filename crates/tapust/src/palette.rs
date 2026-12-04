@@ -476,6 +476,35 @@ mod tests {
         entries
     }
 
+    fn profile(name: &str, line: &str) -> crate::profiles::Profile {
+        crate::profiles::Profile { name: name.into(), program: crate::pty::Program::ShellCommand(line.into()), wsl: None }
+    }
+
+    // Each profile gets a new tab, a split to the right and a split down
+    // once there are two, which run the prefix table's keys for them.
+    #[test]
+    fn two_profiles_or_more_get_new_tabs_and_splits() {
+        assert!(profile_commands(&[profile("One", "one")]).is_empty());
+        let entries = profile_commands(&[profile("One", "one"), profile("Two", "two.exe -x")]);
+        let titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["New Tab: One", "Split Right: One", "Split Down: One", "New Tab: Two", "Split Right: Two", "Split Down: Two"]
+        );
+        let plain = |c| mux::Key { code: KeyCode::Char(c), mods: Mods::default() };
+        assert_eq!(entries[4].run, Run::Profile { key: plain('|'), profile: 1 });
+        assert_eq!(entries[5].run, Run::Profile { key: plain('-'), profile: 1 });
+        assert_eq!(entries[3].action, "two.exe -x");
+    }
+
+    // The list numbers the first nine profiles for Ctrl and the number.
+    #[test]
+    fn the_profile_list_numbers_nine_profiles() {
+        let profiles: Vec<_> = (1..=10).map(|i| profile(&format!("P{i}"), "x")).collect();
+        let entries = profile_choices(&profiles);
+        assert_eq!((entries[0].accel.as_str(), entries[8].accel.as_str(), entries[9].accel.as_str()), ("Ctrl+1", "Ctrl+9", ""));
+        assert_eq!(entries[9].run, Run::ChooseProfile(9));
+    }
 
     fn titles(entries: &[Entry], query: &str) -> Vec<String> {
         filter(entries, query).into_iter().map(|i| entries[i].title.clone()).collect()
