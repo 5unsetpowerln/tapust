@@ -823,6 +823,7 @@ impl Window {
             Binding::ToggleCommandPalette => self.open_palette(pane),
             Binding::OpenConfig { new_window } => self.app.open_config(new_window),
             Binding::ReloadConfig => self.app.reload_config(),
+            Binding::NewWindow => self.run_action(Action::NewWindow),
             Binding::Tab { next } => return self.select_tab(next),
         }
         self.dirty.set(true);

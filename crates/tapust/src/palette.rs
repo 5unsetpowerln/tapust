@@ -179,7 +179,7 @@ const COMMANDS: &[(&str, &str, Source)] = &[
     ),
     ("Split Left", "Split the terminal to the left.", Action(A::SplitLeft, "new_split:left")),
     ("Split Up", "Split the terminal up.", Action(A::SplitUp, "new_split:up")),
-    ("New Window", "Open a new window.", Action(A::NewWindow, "new_window")),
+    ("New Window", "Open a new window.", Bound(Binding::NewWindow, "new_window")),
     ("Close Window", "Close the current window.", Action(A::CloseWindow, "close_window")),
     (
         "Toggle Fullscreen",
@@ -419,24 +419,28 @@ fn rank(entry: &Entry, query: &[String]) -> Option<u32> {
 }
 
 /// 0: the title starts with `word`; 1: `word` is the starts of title words
-/// from the first; 2: a title word starts with it; 3: it is the starts of
-/// later title words; 4: it is inside the title; 5: inside the action.
+/// from the first; 2: it is a whole title word; 3: a title word starts with
+/// it; 4: it is the starts of later title words; 5: it is inside the title;
+/// 6: inside the action. A whole word comes before the words it starts, so
+/// that "new window" runs New Window before New Tab: Windows PowerShell.
 fn word_rank(title: &str, words: &[Vec<char>], action: &str, word: &str) -> Option<u32> {
     let at_word = |at: usize| title[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+    let ends_word = |end: usize| title[end..].chars().next().is_none_or(|c| !c.is_alphanumeric());
     let inside = (0..title.len())
         .filter(|&at| title.is_char_boundary(at) && title[at..].starts_with(word))
         .map(|at| match at {
             0 => 0,
-            _ if at_word(at) => 2,
-            _ => 4,
+            _ if at_word(at) && ends_word(at + word.len()) => 2,
+            _ if at_word(at) => 3,
+            _ => 5,
         })
         .min();
     let chars: Vec<char> = word.chars().collect();
     let starts = words.split_first().and_then(|(first, rest)| {
         let from_first = (1..=common_prefix(first, &chars)).any(|n| word_starts(&chars[n..], rest));
-        if from_first { Some(1) } else { word_starts(&chars, words).then_some(3) }
+        if from_first { Some(1) } else { word_starts(&chars, words).then_some(4) }
     });
-    [inside, starts, action.contains(word).then_some(5)].into_iter().flatten().min()
+    [inside, starts, action.contains(word).then_some(6)].into_iter().flatten().min()
 }
 
 fn common_prefix(a: &[char], b: &[char]) -> usize {

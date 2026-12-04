@@ -29,6 +29,8 @@ pub enum Binding {
     ToggleCommandPalette,
     /// open_config: os_open, or new_window.
     OpenConfig { new_window: bool },
+    /// new_window: a new window with a new session.
+    NewWindow,
     ReloadConfig,
     /// previous_tab, or next_tab when `next`.
     Tab { next: bool },
@@ -388,6 +390,7 @@ fn parse_action(input: &str) -> Option<Option<Binding>> {
         ("open_config", None | Some("os_open")) => Binding::OpenConfig { new_window: false },
         ("open_config", Some("new_window")) => Binding::OpenConfig { new_window: true },
         ("reload_config", None) => Binding::ReloadConfig,
+        ("new_window", None) => Binding::NewWindow,
         ("previous_tab", None) => Binding::Tab { next: false },
         ("next_tab", None) => Binding::Tab { next: true },
         _ => return None,
@@ -420,6 +423,7 @@ impl Default for Keybinds {
             "ctrl++=increase_font_size:1",
             "ctrl+-=decrease_font_size:1",
             "ctrl+0=reset_font_size",
+            "ctrl+shift+n=new_window",
             "shift+home=scroll_to_top",
             "shift+end=scroll_to_bottom",
             "shift+page_up=scroll_page_up",
