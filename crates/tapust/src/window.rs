@@ -1560,7 +1560,7 @@ impl Window {
             return;
         };
         let bar = if self.tab_bar_shown() { self.app.ui_cell(scale).1 } else { 0 };
-        let (bar_y, area_y) = match self.app.config().window_tab_bar_position {
+        let (bar_y, area_y) = match self.app.config().tab_bar_position {
             TabBarPosition::Top => (0, bar as i32),
             TabBarPosition::Bottom => (size.1.saturating_sub(bar) as i32, 0),
         };
@@ -3231,7 +3231,7 @@ impl Window {
             }
             first = first.min(tabs.len().saturating_sub(shown));
             self.tab_scroll.set((first, active_id));
-            let bottom = self.app.config().window_tab_bar_position == TabBarPosition::Bottom;
+            let bottom = self.app.config().tab_bar_position == TabBarPosition::Bottom;
             *self.tab_ranges.borrow_mut() = ui::tab_bar(&mut c, g.tab_bar_y, g.size.0, bottom, &tabs, first, colors);
         }
         if let Some((text, _)) = self.toasts.borrow().last() {
