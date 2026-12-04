@@ -506,6 +506,7 @@ fn read_config() -> (Config, Vec<Diagnostic>) {
 }
 
 /// Closes every window, as a request to stop from outside asks.
+#[cfg(unix)]
 pub fn close_all() {
     let app = APP.with(|a| a.borrow().clone());
     if let Some(app) = app {
@@ -606,7 +607,7 @@ impl Driver {
     }
 
     /// tapust, once the loop has built it.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn app(&self) -> Option<Rc<App>> {
         self.app.clone()
     }

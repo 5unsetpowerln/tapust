@@ -29,7 +29,8 @@ pub struct DesktopNotifications {
 }
 
 /// What the notifier thread does: D-Bus calls wait for the notification
-/// server, which the main thread must not.
+/// server, which the main thread must not. Windows' toasts have no key.
+#[cfg_attr(windows, allow(dead_code))]
 enum Request {
     Show { key: String, title: String, body: String, surface_id: u64 },
     Close { key: String },
