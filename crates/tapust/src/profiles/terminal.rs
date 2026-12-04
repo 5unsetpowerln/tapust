@@ -354,3 +354,140 @@ pub fn shown(candidates: Vec<Candidate>, default: Guid) -> (Vec<Profile>, usize)
     (shown.into_iter().map(|c| c.profile).collect(), at)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(id: &Guid) -> String {
+        let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+    }
+
+    // The built-in profiles' fixed GUIDs are the v5 of their names (cmd's
+    // of its old name), so the computation is Windows Terminal's.
+    #[test]
+    fn guids_are_windows_terminals() {
+        assert_eq!(v5(&PROFILE_NAMESPACE, "Windows PowerShell"), WINDOWS_POWERSHELL);
+        assert_eq!(v5(&PROFILE_NAMESPACE, "cmd"), COMMAND_PROMPT);
+        assert_eq!(text(&v5(&PROFILE_NAMESPACE, "SSH - box")), "9d0b1731-4b28-52fc-bf68-224c3af5e6e7");
+        assert_eq!(parse_guid("{61C54BBD-C2C6-5271-96E7-009A87FF44BF}"), Some(WINDOWS_POWERSHELL));
+        assert_eq!(parse_guid("61c54bbd-c2c6-5271-96e7-009a87ff44bf"), Some(WINDOWS_POWERSHELL));
+        assert_eq!(parse_guid("{61c54bbd-c2c6-5271-96e7}"), None);
+    }
+
+    // A Host counts once a HostName follows it; comments and values of one
+    // character are not read.
+    #[test]
+    fn ssh_hosts_are_hosts_with_a_hostname() {
+        let config = "# comment\r\nHost box\r\n  HostName 10.0.0.1\r\nHost nohostname\r\nHost x\r\n\
+                      Host other\r\n\thostname other.example\r\n  # Host skipped\r\nHost late\n";
+        assert_eq!(ssh_hosts(config), ["box", "other"]);
+        let p = ssh_profile(r"C:\Windows\System32\OpenSSH\ssh.exe", "box");
+        assert_eq!(p.profile.name, "SSH - box");
+        assert_eq!(p.profile.program, Program::ShellCommand(r#""C:\Windows\System32\OpenSSH\ssh.exe" box"#.into()));
+    }
+
+    fn instance(id: &str, version: &str, date: &str) -> VsInstance {
+        VsInstance {
+            id: id.into(),
+            path: format!(r"C:\VS\{id}"),
+            version: version.into(),
+            install_date: date.into(),
+            product_line: "2022".into(),
+            nickname: String::new(),
+            channel_id: "VisualStudio.17.Release".into(),
+        }
+    }
+
+    // The latest instance first; each has its Developer Command Prompt and
+    // PowerShell, the older ones hidden.
+    #[test]
+    fn visual_studio_profiles_follow_windows_terminal() {
+        let json = r#"[
+            {"instanceId": "old", "installationPath": "C:\\VS\\old", "installationVersion": "17.2.1.0",
+             "installDate": "2023-01-01T00:00:00Z", "channelId": "VisualStudio.17.Preview",
+             "catalog": {"productLineVersion": "2022"}},
+            {"instanceId": "new", "installationPath": "C:\\VS\\new", "installationVersion": "17.10.3.0",
+             "installDate": "2024-01-01T00:00:00Z", "channelId": "VisualStudio.17.Release",
+             "catalog": {"productLineVersion": "2022"}, "properties": {"nickname": "work"}}
+        ]"#;
+        let instances = vs_instances(json);
+        assert_eq!(instances.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["new", "old"]);
+        let profiles = vs_profiles(&instances, |_| true, false);
+        let names: Vec<(&str, Option<bool>)> = profiles.iter().map(|c| (c.profile.name.as_str(), c.hidden)).collect();
+        assert_eq!(
+            names,
+            [
+                ("Developer Command Prompt for VS 2022 (work)", Some(false)),
+                ("Developer PowerShell for VS 2022 (work)", Some(false)),
+                ("Developer Command Prompt for VS 2022 [Preview]", Some(true)),
+                ("Developer PowerShell for VS 2022 [Preview]", Some(true)),
+            ]
+        );
+        assert_eq!(
+            profiles[0].profile.program,
+            Program::ShellCommand(r#"cmd.exe /k "C:\VS\new\Common7\Tools\VsDevCmd.bat" -startdir=none -arch=x64 -host_arch=x64"#.into())
+        );
+        assert_eq!(
+            profiles[1].profile.program,
+            Program::ShellCommand(
+                r#"powershell.exe -NoExit -Command "&{Import-Module """C:\VS\new\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"""; Enter-VsDevShell new -SkipAutomaticLocation -DevCmdArguments """-arch=x64 -host_arch=x64"""}""#.into()
+            )
+        );
+        assert_eq!(text(&profiles[0].guid), text(&v5(&PROFILE_NAMESPACE, "VsDevCmdnew")));
+        // Before 16.2 there is no Developer PowerShell; before 16.3 the
+        // module is in vsdevshell; a missing script leaves its profile out.
+        let old = [instance("a", "16.1.0.0", "")];
+        assert_eq!(vs_profiles(&old, |_| true, true).len(), 1);
+        let mid = [instance("b", "16.2.5.0", "")];
+        let shell = vs_profiles(&mid, |path| !path.ends_with(".bat"), true);
+        assert_eq!(shell.len(), 1);
+        let Program::ShellCommand(line) = &shell[0].profile.program else { panic!() };
+        assert!(line.starts_with("pwsh.exe ") && line.contains(r"\vsdevshell\Microsoft.VisualStudio.DevShell.dll"), "{line}");
+        assert_eq!(text(&v5(&PROFILE_NAMESPACE, "VsDevCmdabcd1234")), "951b860b-bc0b-5144-9a11-0b25abf59a26");
+    }
+
+    // A fragment adds profiles (with a GUID from the name and its source
+    // when it names none), updates others, and hides them.
+    #[test]
+    fn fragments_add_and_update_profiles() {
+        let wsl = r#"{
+            // WSL's fragment for a distribution
+            "profiles": [
+                {"name": "Ubuntu", "commandline": "%SystemRoot%\\system32\\wsl.exe -d Ubuntu", "startingDirectory": "~"},
+                {"updates": "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}", "hidden": true},
+                {"commandline": "nameless.exe"},
+            ]
+        }"#;
+        let profiles = fragment_profiles("Microsoft.WSL", wsl);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(text(&profiles[0].guid.unwrap()), "9d804f89-05ff-5c5d-872f-298339e35073");
+        let expand = |line: &str| line.replace("%SystemRoot%", r"C:\Windows");
+        let mut candidates = vec![
+            Candidate {
+                guid: WINDOWS_POWERSHELL,
+                profile: Profile { name: "Windows PowerShell".into(), program: Program::LoginShell, wsl: None },
+                hidden: None,
+            },
+            Candidate {
+                guid: COMMAND_PROMPT,
+                profile: Profile { name: "Command Prompt".into(), program: Program::LoginShell, wsl: None },
+                hidden: None,
+            },
+        ];
+        merge_fragment(&mut candidates, profiles, &expand);
+        let (shown, default) = shown(candidates, WINDOWS_POWERSHELL);
+        let names: Vec<&str> = shown.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!((names, default), (vec!["Windows PowerShell", "Ubuntu"], 0));
+        assert_eq!(shown[1].program, Program::ShellCommand(r"C:\Windows\system32\wsl.exe -d Ubuntu".into()));
+        // The list form, and a new profile that is already there.
+        let list = r#"{"profiles": {"list": [{"guid": "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}", "name": "Other", "hidden": true}]}}"#;
+        let mut candidates = vec![Candidate {
+            guid: WINDOWS_POWERSHELL,
+            profile: Profile { name: "Windows PowerShell".into(), program: Program::LoginShell, wsl: None },
+            hidden: Some(false),
+        }];
+        merge_fragment(&mut candidates, fragment_profiles("x", list), &expand);
+        assert_eq!((candidates.len(), candidates[0].hidden, candidates[0].profile.name.as_str()), (1, Some(false), "Windows PowerShell"));
+    }
+}
