@@ -805,7 +805,7 @@ mod tests {
             TabLabel { title: "one".into(), active: false, attention: false },
             TabLabel { title: "two".into(), active: true, attention: false },
         ];
-        let ranges = tab_bar(&mut c, 0, 400, &tabs, 0, &colors);
+        let ranges = tab_bar(&mut c, 0, 400, false, &tabs, 0, &colors);
         assert_eq!(ranges, [(0, (0, 200)), (1, (200, 400))]);
         assert_eq!(c.hit_at(50.0, 5.0), Some(Hit::Tab(0)));
         assert_eq!(c.hit_at(385.0, 5.0), Some(Hit::TabClose(1)));
@@ -813,6 +813,20 @@ mod tests {
         let text: String = row.iter().filter(|cell| cell.ch != 0).map(|cell| char::from_u32(cell.ch).unwrap()).collect();
         assert!(text.contains("one") && text.contains("two"), "{text}");
         assert!(c.frame.rects.iter().any(|r| r.color == colors.tab_indicator && r.x == 200));
+    }
+
+    // A bar at the bottom is where it is put, with the selected tab's line
+    // on its top edge, next to the terminal.
+    #[test]
+    fn a_bar_at_the_bottom_marks_its_top_edge() {
+        let mut c = Canvas::new((10, 20));
+        let colors = Colors::new(&Config::default());
+        let tabs = [TabLabel { title: "one".into(), active: true, attention: false }];
+        tab_bar(&mut c, 100, 400, true, &tabs, 0, &colors);
+        assert_eq!(c.hit_at(50.0, 105.0), Some(Hit::Tab(0)));
+        assert_eq!(c.hit_at(50.0, 5.0), None);
+        let line = c.frame.rects.iter().find(|r| r.color == colors.tab_indicator).expect("the selected tab's line");
+        assert_eq!((line.y, line.h), (100, 2));
     }
 
     // As GTK's tab bar with expanded tabs, the tabs take the whole bar
@@ -823,9 +837,9 @@ mod tests {
         let colors = Colors::new(&Config::default());
         let tab = |active| TabLabel { title: "t".into(), active, attention: false };
         let mut c = Canvas::new((10, 20));
-        assert_eq!(tab_bar(&mut c, 0, 2005, &[tab(true)], 0, &colors), [(0, (0, 2005))]);
+        assert_eq!(tab_bar(&mut c, 0, 2005, false, &[tab(true)], 0, &colors), [(0, (0, 2005))]);
         let mut c = Canvas::new((10, 20));
-        let ranges = tab_bar(&mut c, 0, 405, &[tab(false), tab(false), tab(true)], 0, &colors);
+        let ranges = tab_bar(&mut c, 0, 405, false, &[tab(false), tab(false), tab(true)], 0, &colors);
         assert_eq!(ranges, [(0, (0, 130)), (1, (130, 260)), (2, (260, 405))]);
         assert_eq!(c.hit_at(404.0, 5.0), Some(Hit::TabClose(2)));
         assert!(c.frame.rects.iter().any(|r| r.color == colors.tab_indicator && (r.x, r.w) == (260, 145)));
@@ -842,7 +856,7 @@ mod tests {
         let colors = Colors::new(&Config::default());
         let tabs: Vec<TabLabel> =
             (0..10).map(|i| TabLabel { title: format!("t{i}"), active: i == 7, attention: false }).collect();
-        let ranges = tab_bar(&mut c, 0, 400, &tabs, 4, &colors);
+        let ranges = tab_bar(&mut c, 0, 400, false, &tabs, 4, &colors);
         assert_eq!(ranges.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [4, 5, 6, 7, 8, 9]);
         assert_eq!(ranges[0].1, (0, 60));
         assert_eq!(c.hit_at(65.0, 5.0), Some(Hit::Tab(5)));
@@ -857,7 +871,7 @@ mod tests {
         let mut c = Canvas::new((fonts.cell_width, fonts.cell_height));
         let colors = Colors::new(&Config::default());
         let tabs = [TabLabel { title: "MMMM".into(), active: true, attention: false }];
-        tab_bar(&mut c, 0, 400, &tabs, 0, &colors);
+        tab_bar(&mut c, 0, 400, false, &tabs, 0, &colors);
         let mut target = render::Target::offscreen(&gpu, 400, 40);
         renderer.draw(&gpu, &mut target, &mut c.frame, (0, 0, 400, 40), true);
         let pixels = target.pixels(&gpu);

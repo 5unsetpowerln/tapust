@@ -1396,6 +1396,13 @@ mod tests {
             errors("window-show-tab-bar"),
             ["/c/config:1:window-show-tab-bar: value required, valid values are: always, auto, never"]
         );
+        assert_eq!(ok("").window_tab_bar_position, TabBarPosition::Top);
+        assert_eq!(ok("window-tab-bar-position = bottom").window_tab_bar_position, TabBarPosition::Bottom);
+        assert_eq!(ok("window-tab-bar-position = bottom\nwindow-tab-bar-position =").window_tab_bar_position, TabBarPosition::Top);
+        assert_eq!(
+            errors("window-tab-bar-position = left"),
+            ["/c/config:1:window-tab-bar-position: invalid value \"left\", valid values are: top, bottom"]
+        );
     }
 
     /// GTK's options and the settings of its title bar are gone with it.

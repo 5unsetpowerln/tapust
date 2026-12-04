@@ -3599,6 +3599,43 @@ mod tests {
             }
         }
 
+        /// With window-tab-bar-position = bottom, the panes start at the top,
+        /// the tab bar is under them, and a click on its first tab selects it.
+        #[test]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+        fn a_tab_bar_at_the_bottom_is_under_the_panes() {
+            headless::run("window::tests::sway::bottom_tab_bar_in_sway");
+        }
+
+        #[test]
+        #[ignore = "run in a headless sway by a_tab_bar_at_the_bottom_is_under_the_panes"]
+        fn bottom_tab_bar_in_sway() {
+            let mut tapust = Tapust::start(COMMAND, None);
+            let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory")).join("tapust/config");
+            let text = std::fs::read_to_string(&config).expect("the configuration");
+            std::fs::write(&config, format!("{text}window-tab-bar-position = bottom\n")).expect("the configuration");
+            tapust.app().reload_config();
+            let win = first_window(&tapust);
+            let first = win.state.borrow().session.active_pane();
+            win.command(Command::NewWindow { cwd_of_active: false, at: NewAt::AfterLast });
+            let second = win.state.borrow().session.active_pane();
+            tapust.wait_until("the new tab shown", || placed(&win) == [second]);
+            tapust.wait_until("the tab bar drawn", || win.tab_ranges.borrow().len() == 2);
+            let (size, bar, bar_y, pane) = {
+                let g = win.geometry.borrow();
+                (g.size, g.tab_bar, g.tab_bar_y, g.panes[0].1)
+            };
+            assert!(bar > 0, "the tab bar shows with two tabs");
+            assert_eq!(bar_y, (size.1 - bar) as i32, "the bar is at the bottom");
+            assert_eq!(pane.1, 0, "the pane starts at the top");
+            assert!(pane.1 + pane.3 as i32 <= bar_y, "the pane ends above the bar: {pane:?}");
+            let x = win.tab_ranges.borrow()[0].1.0 + 10;
+            win.pointer.set(Some((f64::from(x), f64::from(bar_y + 2))));
+            win.mouse_button(ElementState::Pressed, MouseButton::Left);
+            win.mouse_button(ElementState::Released, MouseButton::Left);
+            tapust.wait_until("the first tab shown", || placed(&win) == [first]);
+        }
+
         /// The panes of a tab selected again draw their content, also the one
         /// moved into a split: each pane's rectangle of the window's frame has
         /// its text, as bright as when the tab was set up.
