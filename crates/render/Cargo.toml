@@ -14,6 +14,9 @@ wgpu = { version = "30", default-features = false, features = ["std", "parking_l
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 
-[dev-dependencies]
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 # Only for the test that opens a real window.
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen"] }
