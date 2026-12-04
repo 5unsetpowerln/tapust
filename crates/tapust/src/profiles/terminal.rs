@@ -457,6 +457,9 @@ mod tests {
             )
         );
         assert_eq!(text(&profiles[0].guid), text(&v5(&PROFILE_NAMESPACE, "VsDevCmdnew")));
+        // Both show Visual Studio's icon.
+        let devenv = Some(PathBuf::from(r"C:\VS\new\Common7\IDE\devenv.exe"));
+        assert_eq!((&profiles[0].profile.icon, &profiles[1].profile.icon), (&devenv, &devenv));
         // Before 16.2 there is no Developer PowerShell; before 16.3 the
         // module is in vsdevshell; a missing script leaves its profile out.
         let old = [instance("a", "16.1.0.0", "")];
@@ -467,6 +470,27 @@ mod tests {
         let Program::ShellCommand(line) = &shell[0].profile.program else { panic!() };
         assert!(line.starts_with("pwsh.exe ") && line.contains(r"\vsdevshell\Microsoft.VisualStudio.DevShell.dll"), "{line}");
         assert_eq!(text(&v5(&PROFILE_NAMESPACE, "VsDevCmdabcd1234")), "951b860b-bc0b-5144-9a11-0b25abf59a26");
+    }
+
+    // A fragment's icon is a file once its variables are expanded, in a new
+    // profile or an update; Windows Terminal's own pictures and emoji are
+    // not files.
+    #[test]
+    fn fragment_icons_are_files() {
+        let root = if cfg!(windows) { r"C:\icons" } else { "/icons" };
+        let fragment = r#"{"profiles": [
+            {"name": "A", "icon": "%ICONS%/a.png"},
+            {"name": "B", "icon": "ms-appx:///ProfileIcons/b.png"},
+            {"name": "C", "icon": "\ud83d\udc27"},
+            {"updates": "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}", "icon": "%ICONS%/cmd.ico"}
+        ]}"#;
+        let expand = |line: &str| line.replace("%ICONS%", root);
+        let cmd = Profile { name: "Command Prompt".into(), program: Program::LoginShell, wsl: None, icon: None };
+        let mut candidates = vec![Candidate { guid: COMMAND_PROMPT, profile: cmd, hidden: None }];
+        merge_fragment(&mut candidates, fragment_profiles("x", fragment), &expand);
+        let icons: Vec<Option<PathBuf>> = candidates.into_iter().map(|c| c.profile.icon).collect();
+        let file = |name: &str| Some(PathBuf::from(format!("{root}/{name}")));
+        assert_eq!(icons, [file("cmd.ico"), file("a.png"), None, None]);
     }
 
     // A fragment adds profiles (with a GUID from the name and its source

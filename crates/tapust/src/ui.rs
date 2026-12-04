@@ -823,6 +823,27 @@ mod tests {
         assert_eq!(Colors::new(&config).border, [5, 5, 5, 255]);
     }
 
+    // A row's icon sits at the left of its two lines, centered on them, and
+    // every row's text starts after the icons' column.
+    #[test]
+    fn list_rows_show_their_icons_at_the_left() {
+        let mut c = Canvas::new((10, 20));
+        let colors = Colors::new(&Config::default());
+        assert_eq!(list_icon_size((10, 20)), 30);
+        let icon = Arc::new(Pixels::new(30, 30, vec![255; 30 * 30 * 4]));
+        let row = |icon| Row { title: "Profile".into(), subtitle: "program".into(), accel: String::new(), emphasized: false, icon };
+        let rows = [row(Some(icon.clone())), row(None)];
+        let entry = LineEdit::default();
+        let view = ListView { entry: &entry, placeholder: "", rows: &rows, selected: Some(0), scroll: 0, icons: true };
+        list(&mut c, (1000, 800), &view, &colors);
+        let grid = &c.frame.grids[0];
+        // Column 1 of the first row's lines (2 and 3), 5 pixels down.
+        assert_eq!(c.frame.images, [Image { x: grid.x + 10, y: grid.y + 2 * 20 + 5, pixels: icon }]);
+        // The icon takes 3 columns and leaves one blank: the text starts at 5.
+        let text = |row: u16| grid.row(row)[5..12].iter().map(|cell| char::from_u32(cell.ch).unwrap_or(' ')).collect::<String>();
+        assert_eq!([text(2), text(3), text(4)], ["Profile", "program", "Profile"]);
+    }
+
     #[test]
     fn tabs_share_the_bar_and_mark_the_active_one() {
         let mut c = Canvas::new((10, 20));

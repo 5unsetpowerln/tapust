@@ -214,3 +214,24 @@ mod windows {
         super::fit(info.width, info.height, &rgba, size)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Shrinking averages the premultiplied pixels a target pixel covers;
+    // enlarging repeats the nearest; transparent pixels give no color.
+    #[test]
+    fn images_fit_the_size_premultiplied() {
+        let red = [255, 0, 0, 255];
+        let clear = [0, 255, 0, 0];
+        let half_blue = [0, 0, 255, 128];
+        let image = [red, clear, red, clear].concat();
+        let shrunk = fit(2, 2, &image, 1).expect("an image");
+        assert_eq!((shrunk.width, shrunk.height, shrunk.rgba.as_slice()), (1, 1, &[128, 0, 0, 128][..]));
+        let grown = fit(1, 1, &half_blue, 2).expect("an image");
+        assert_eq!(grown.rgba, [[0, 0, 128, 128]; 4].concat());
+        assert_eq!(fit(0, 0, &[], 4), None);
+        assert_eq!(fit(2, 2, &red, 4), None, "too few pixels");
+    }
+}
