@@ -2,6 +2,7 @@
 //! notifications of one surface.
 
 use std::cell::RefCell;
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::hash::Hasher;
 use std::rc::Rc;
@@ -52,9 +53,11 @@ fn notifier() -> &'static Mutex<Sender<Request>> {
     NOTIFIER.get_or_init(|| {
         let (sender, receiver) = channel::<Request>();
         let run = move || {
+            #[cfg(target_os = "linux")]
             let mut shown: HashMap<String, notify_rust::NotificationHandle> = HashMap::new();
             for request in receiver {
                 match request {
+                    #[cfg(target_os = "linux")]
                     Request::Show { key, title, body, surface_id } => {
                         let mut notification = notify_rust::Notification::new();
                         notification.appname("tapust").summary(&title).body(&body).icon(theme::ICON).action("default", "Show");
@@ -70,11 +73,27 @@ fn notifier() -> &'static Mutex<Sender<Request>> {
                             Err(err) => eprintln!("tapust: cannot show a notification: {err}"),
                         }
                     }
+                    // A toast under tapust's AppUserModelID, which the
+                    // installer registers.
+                    #[cfg(windows)]
+                    Request::Show { title, body, surface_id, .. } => {
+                        let mut notification = notify_rust::Notification::new();
+                        notification.appname("tapust").summary(&title).body(&body).app_id(theme::APP_ID);
+                        match notification.show() {
+                            Ok(handle) => wait_for_click(handle, surface_id),
+                            Err(err) => eprintln!("tapust: cannot show a notification: {err}"),
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
                     Request::Close { key } => {
                         if let Some(handle) = shown.remove(&key) {
                             handle.close();
                         }
                     }
+                    // Windows keeps a toast in the notification center until
+                    // the user clears it: an application cannot withdraw it.
+                    #[cfg(windows)]
+                    Request::Close { .. } => {}
                 }
             }
         };
@@ -87,15 +106,34 @@ fn notifier() -> &'static Mutex<Sender<Request>> {
 
 /// A click on the notification `id` presents its surface; the thread ends
 /// with the notification.
+#[cfg(target_os = "linux")]
 fn wait_for_click(id: u32, surface_id: u64) {
     let wait = move || {
         let _ = notify_rust::handle_action(id, |response| {
             if matches!(response, notify_rust::ActionResponse::Custom("default")) {
-                mainloop::call(move || PRESENT.with_borrow(|p| p.as_ref().map(|p| p(surface_id))).unwrap_or(()));
+                present(surface_id);
             }
         });
     };
     let _ = std::thread::Builder::new().name("notification".into()).spawn(wait);
+}
+
+/// A click on the toast presents its surface; the thread ends with the toast.
+#[cfg(windows)]
+fn wait_for_click(toast: notify_rust::NotificationHandle, surface_id: u64) {
+    let wait = move || {
+        let _ = toast.wait_for_response(|response: &notify_rust::NotificationResponse| {
+            if matches!(response, notify_rust::NotificationResponse::Default) {
+                present(surface_id);
+            }
+        });
+    };
+    let _ = std::thread::Builder::new().name("notification".into()).spawn(wait);
+}
+
+/// Presents the surface `surface_id` on the main thread.
+fn present(surface_id: u64) {
+    mainloop::call(move || PRESENT.with_borrow(|p| p.as_ref().map(|p| p(surface_id))).unwrap_or(()));
 }
 
 fn request(request: Request) {

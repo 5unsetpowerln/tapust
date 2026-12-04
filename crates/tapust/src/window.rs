@@ -379,7 +379,7 @@ fn attributes(title: &str, size: Option<(u32, u32)>, decorated: bool) -> WindowA
     #[cfg(target_os = "linux")]
     {
         use winit::platform::wayland::WindowAttributesExtWayland;
-        attributes = attributes.with_name("dev.tapust.tapust", "tapust");
+        attributes = attributes.with_name(theme::APP_ID, "tapust");
     }
     attributes
 }

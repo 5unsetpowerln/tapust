@@ -39,6 +39,9 @@ pub const RESIZE_OVERLAY_DELAY: std::time::Duration = std::time::Duration::from_
 
 /// The notifications' icon: the icon theme's generic terminal, since
 /// tapust installs no icon of its own (ghostty uses its bundle id).
+/// The application's id: Wayland's app id, Windows' AppUserModelID.
+pub const APP_ID: &str = "dev.tapust.tapust";
+
 pub const ICON: &str = "utilities-terminal";
 
 /// ghostty removes a progress bar the program has not updated for this long.
