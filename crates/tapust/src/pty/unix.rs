@@ -1,15 +1,9 @@
-//! Pseudo-terminals, the shell process and each pane's I/O thread.
-//!
-//! The I/O thread reads PTY output in large chunks and parses it under the
-//! terminal lock. While the renderer holds the lock, the I/O thread keeps
-//! reading into its buffer instead of waiting, so one lock acquisition parses
-//! as much as possible. The renderer can ask for the lock with
-//! [`Shared::want_lock`]; the I/O thread then releases it after the chunk it
-//! is parsing. It also watches the child process, as ghostty does, and
-//! reports its exit once the output read so far is parsed.
+//! The Unix PTY: openpty, a session with the PTY as its controlling
+//! terminal, and an I/O thread that polls the master, an eventfd that wakes
+//! it and a pidfd that reports the child's exit.
 
 use std::collections::VecDeque;
-use std::ffi::{CStr, OsStr, OsString};
+use std::ffi::{CStr, OsStr};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -18,37 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 
+use super::{ChildExit, Feed, OTHER_TERMINALS, PaneIo, Program, READ_BUFFER, Shared, parse_window_name};
 use crate::shell;
-
-const READ_BUFFER: usize = 1 << 20;
-
-/// What the I/O thread drives: a terminal, or a recorder in tests.
-pub trait Feed: Send + 'static {
-    fn feed(&mut self, bytes: &[u8]);
-    /// Bytes to send back to the application (query replies).
-    fn take_replies(&mut self) -> Option<Vec<u8>>;
-    /// Whether the application must hear of a change besides the cells.
-    fn take_news(&mut self) -> bool;
-}
-
-impl Feed for term::Terminal {
-    fn feed(&mut self, bytes: &[u8]) {
-        term::Terminal::feed(self, bytes);
-    }
-
-    fn take_replies(&mut self) -> Option<Vec<u8>> {
-        term::Terminal::take_replies(self)
-    }
-
-    fn take_news(&mut self) -> bool {
-        term::Terminal::take_news(self)
-    }
-}
 
 fn cvt(ret: libc::c_int) -> io::Result<libc::c_int> {
     if ret == -1 { Err(io::Error::last_os_error()) } else { Ok(ret) }
@@ -73,54 +42,11 @@ fn login_shell() -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsStr::from_bytes(shell.to_bytes())))
 }
 
-/// Variables that identify another terminal or multiplexer to its programs.
-const OTHER_TERMINALS: [&str; 19] = [
-    "TMUX",
-    "TMUX_PANE",
-    "STY",
-    "VTE_VERSION",
-    "KITTY_WINDOW_ID",
-    "KITTY_PID",
-    "KITTY_PUBLIC_KEY",
-    "WEZTERM_PANE",
-    "WEZTERM_UNIX_SOCKET",
-    "WEZTERM_EXECUTABLE",
-    "GHOSTTY_RESOURCES_DIR",
-    "GHOSTTY_BIN_DIR",
-    "GHOSTTY_SHELL_FEATURES",
-    "ALACRITTY_SOCKET",
-    "ALACRITTY_WINDOW_ID",
-    "KONSOLE_VERSION",
-    "LC_TERMINAL",
-    "LC_TERMINAL_VERSION",
-    "WINDOWID",
-];
-
 /// The controlling side of a PTY with a process on the other side.
 pub struct Pty {
     master: OwnedFd,
     child: Child,
     started: Instant,
-}
-
-/// How the child process ended (ghostty's Message.ChildExited).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChildExit {
-    /// The exit status, or the number of the signal that killed it.
-    pub code: u32,
-    /// From the spawn to the exit.
-    pub runtime: Duration,
-}
-
-/// What a pane runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Program {
-    /// The login shell as a login shell (argv[0] prefixed with '-', like tmux).
-    LoginShell,
-    /// A program and its arguments.
-    Argv(Vec<OsString>),
-    /// ghostty's shell command: a command line for `/bin/sh -c`.
-    ShellCommand(String),
 }
 
 impl Pty {
@@ -255,96 +181,34 @@ impl Drop for Pty {
     }
 }
 
-/// tmux 3.6 `parse_window_name`.
-pub fn parse_window_name(input: &str) -> String {
-    let mut name = input.strip_prefix('"').unwrap_or(input);
-    name = &name[..name.find('"').unwrap_or(name.len())];
-    name = name.strip_prefix("exec ").unwrap_or(name);
-    name = name.trim_start_matches([' ', '-']);
-    name = &name[..name.find(' ').unwrap_or(name.len())];
-    while let Some(last) = name.chars().last().filter(|_| name.len() > 1) {
-        if last.is_ascii_alphanumeric() || last.is_ascii_punctuation() {
-            break;
-        }
-        name = &name[..name.len() - last.len_utf8()];
-    }
-    if name.starts_with('/') {
-        name = Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or(name);
-    }
-    name.to_owned()
-}
-
-/// State shared between a pane's I/O thread and the main thread.
-pub struct Shared<T> {
-    pub term: Mutex<T>,
-    /// Set by the I/O thread after it changed the terminal; cleared by the renderer.
-    pub dirty: AtomicBool,
-    /// Set by the I/O thread when the terminal has news besides the cells
-    /// (Feed::take_news); cleared by the application when woken for it.
-    pub news: AtomicBool,
-    /// Set by the renderer while it waits for the terminal lock.
-    pub want_lock: AtomicBool,
-    pub exited: OnceLock<ChildExit>,
-    pending: Mutex<VecDeque<u8>>,
+/// The PTY's master as writers and the I/O thread use it, and the eventfd
+/// that wakes the I/O thread.
+pub(super) struct Port {
     master: RawFd,
     wake: OwnedFd,
 }
 
-impl<T> Shared<T> {
+impl Port {
+    /// Writes what the PTY takes without blocking.
+    pub(super) fn try_write(&self, bytes: &[u8]) -> usize {
+        let n = unsafe { libc::write(self.master, bytes.as_ptr().cast(), bytes.len()) };
+        if n > 0 { n as usize } else { 0 }
+    }
+
+    pub(super) fn wake(&self) {
+        let one: u64 = 1;
+        unsafe { libc::write(self.wake.as_raw_fd(), (&one as *const u64).cast(), 8) };
+    }
+
     /// ghostty's password input heuristic: the line discipline is canonical
     /// but does not echo.
-    pub fn password_input(&self) -> bool {
+    pub(super) fn password_input(&self) -> bool {
         let mut tio: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(self.master, &mut tio) } == -1 {
             return false;
         }
         tio.c_lflag & libc::ICANON != 0 && tio.c_lflag & libc::ECHO == 0
     }
-
-    /// Writes input for the application: directly when the PTY takes it,
-    /// otherwise the rest is queued for the I/O thread, keeping byte order.
-    pub fn write(&self, bytes: &[u8]) {
-        let mut pending = self.pending.lock();
-        let mut rest = bytes;
-        if pending.is_empty() {
-            while !rest.is_empty() {
-                let n = unsafe { libc::write(self.master, rest.as_ptr().cast(), rest.len()) };
-                if n <= 0 {
-                    break;
-                }
-                rest = &rest[n as usize..];
-            }
-        }
-        if !rest.is_empty() {
-            pending.extend(rest);
-            drop(pending);
-            self.wake();
-        }
-    }
-
-    fn wake(&self) {
-        let one: u64 = 1;
-        unsafe { libc::write(self.wake.as_raw_fd(), (&one as *const u64).cast(), 8) };
-    }
-}
-
-impl PaneIo<term::Terminal> {
-    /// The directory a pane split from this one starts in: the one the
-    /// shell reported last (OSC 7, as ghostty inherits), which follows the
-    /// shell's `cd` whatever program it runs; else the foreground process's,
-    /// as tmux's pane_current_path.
-    pub fn cwd(&self) -> Option<PathBuf> {
-        let reported = self.shared.term.lock().reported_cwd().map(PathBuf::from);
-        reported.filter(|dir| dir.is_dir()).or_else(|| self.pty.foreground_cwd())
-    }
-}
-
-/// A running pane: its PTY and I/O thread.
-pub struct PaneIo<T> {
-    pub pty: Pty,
-    pub shared: Arc<Shared<T>>,
-    thread: Option<JoinHandle<()>>,
-    stop: Arc<AtomicBool>,
 }
 
 impl<T: Feed> PaneIo<T> {
@@ -362,8 +226,7 @@ impl<T: Feed> PaneIo<T> {
             want_lock: AtomicBool::new(false),
             exited: OnceLock::new(),
             pending: Mutex::new(VecDeque::new()),
-            master: pty.master.as_raw_fd(),
-            wake: unsafe { OwnedFd::from_raw_fd(wake) },
+            port: Port { master: pty.master.as_raw_fd(), wake: unsafe { OwnedFd::from_raw_fd(wake) } },
         });
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -374,22 +237,12 @@ impl<T: Feed> PaneIo<T> {
     }
 }
 
-impl<T> Drop for PaneIo<T> {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.shared.wake();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 fn io_loop<T: Feed>(shared: &Shared<T>, stop: &AtomicBool, (pidfd, started): (OwnedFd, Instant), notify: impl Fn()) {
     let mut buf = vec![0u8; READ_BUFFER].into_boxed_slice();
     let mut filled = 0;
     let mut scratch: Vec<u8> = Vec::new();
-    let master = shared.master;
-    let wake = shared.wake.as_raw_fd();
+    let master = shared.port.master;
+    let wake = shared.port.wake.as_raw_fd();
     // Every process closed the slave side.
     let mut eof = false;
     // The child exited, not yet reported.
@@ -511,7 +364,9 @@ fn child_exit(pidfd: &OwnedFd, started: Instant) -> io::Result<ChildExit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     #[derive(Default)]
     struct Recorder(Vec<u8>);
@@ -627,14 +482,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1), "the write blocked the caller");
         let out = wait_for(&io, &rx, |_, exited| exited);
         assert!(out.ends_with("done"), "{out:?}");
-    }
-
-    #[test]
-    fn window_names_follow_tmux() {
-        assert_eq!(parse_window_name("-bash"), "bash");
-        assert_eq!(parse_window_name("/usr/bin/vim"), "vim");
-        assert_eq!(parse_window_name("\"exec  /bin/zsh\" -l"), "zsh");
-        assert_eq!(parse_window_name("python3 script.py"), "python3");
     }
 
     /// A directory under the test binary's target directory, for a shell's
