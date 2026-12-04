@@ -3218,7 +3218,6 @@ fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::headless::{self, Tapust};
 
     #[test]
     fn paste_encoding_follows_ghostty() {
@@ -3262,315 +3261,322 @@ mod tests {
     /// when its repeats come as presses without a release (a compositor or
     /// an input method repeating keys itself, which winit does not mark),
     /// as in the GTK version: prefix and L held move the divider each time.
-    #[test]
-    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
-    fn a_held_key_repeats_its_binding() {
-        headless::run("window::tests::held_key_in_sway");
-    }
+    /// Tests that run tapust in a headless sway, which only Linux has.
+    #[cfg(target_os = "linux")]
+    mod sway {
+        use super::*;
+        use crate::headless::{self, Tapust};
 
-    #[test]
-    #[ignore = "run in a headless sway by a_held_key_repeats_its_binding"]
-    fn held_key_in_sway() {
-        use winit::keyboard::{KeyCode, KeyLocation};
-        let mut tapust = Tapust::start(COMMAND, None);
-        let win = first_window(&tapust);
-        win.command(split());
-        tapust.wait_until("the split shown", || placed(&win).len() == 2);
-        let pane = win.state.borrow().session.active_pane();
-        let divider = || win.geometry.borrow().dividers[0].rect.0;
-        // A press as the keyboard handler makes it, through the held key.
-        let press = |text: &str, code: KeyCode, mods: ModifiersState| {
-            let press = Press {
-                key: Key::Character(text.into()),
-                code: Some(code),
-                location: KeyLocation::Standard,
-                mods,
-                consumed: mods & ModifiersState::SHIFT,
-                unshifted: text.to_lowercase().chars().next(),
-            };
-            let repeat = win.held_key.pressed(PhysicalKey::Code(code), false);
-            win.key(pane, press, None, repeat);
-        };
-        press("b", KeyCode::KeyB, ModifiersState::CONTROL);
-        win.held_key.released(PhysicalKey::Code(KeyCode::KeyB));
-        // After the prefix keys are commands, which no input method takes.
-        assert!(!win.ime_on.get(), "the input method is off after the prefix");
-        let start = divider();
-        press("L", KeyCode::KeyL, ModifiersState::SHIFT);
-        tapust.wait_until("the first resize", || divider() != start);
-        let step = divider() - start;
-        assert!(step > 0, "prefix L moves the divider right");
-        // Past tmux's repeat time, as a key's first repeat comes after its delay.
-        std::thread::sleep(Duration::from_millis(700));
-        for _ in 0..3 {
-            press("L", KeyCode::KeyL, ModifiersState::SHIFT);
+        #[test]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+        fn a_held_key_repeats_its_binding() {
+            headless::run("window::tests::sway::held_key_in_sway");
         }
-        win.held_key.released(PhysicalKey::Code(KeyCode::KeyL));
-        // Each resize moves the divider by the same cells, give or take a
-        // pixel of rounding.
-        tapust.wait_until("three more resizes", || (divider() - start - 4 * step).abs() <= 3);
-        // The repeat time over, keys are text again.
-        tapust.wait_until("the input method back on", || win.ime_on.get());
-    }
 
-    /// What every pane runs in the headless sway: 30 lines of text, then
-    /// nothing while the test runs.
-    const COMMAND: &str = "printf 'line %s of the pane\\n' $(seq 30); exec sleep 60";
-
-    fn first_window(tapust: &Tapust) -> Rc<Window> {
-        tapust.app().windows()[0].clone()
-    }
-
-    fn split() -> Command {
-        Command::SplitWindow { horizontal: true, before: false, full: false, cwd_of_active: true }
-    }
-
-    /// The panes of the window's current tab.
-    fn tab_panes(win: &Window) -> Vec<PaneId> {
-        let st = win.state.borrow();
-        let mut panes = Vec::new();
-        st.session.tree(st.session.current()).expect("the current tab").0.leaves(&mut panes);
-        panes
-    }
-
-    /// The panes the window lays out.
-    fn placed(win: &Window) -> Vec<PaneId> {
-        win.geometry.borrow().panes.iter().map(|(id, _)| *id).collect()
-    }
-
-    /// The pane's program printed COMMAND's last line.
-    fn printed(win: &Window, pane: PaneId) -> bool {
-        let st = win.state.borrow();
-        let Some(io) = st.panes.get(&pane).and_then(|p| p.io.as_ref()) else { return false };
-        let term = io.shared.term.lock();
-        let y = term.cursor().y;
-        y > 0 && term.row(y - 1).iter().filter_map(|c| c.char()).collect::<String>().starts_with("line 30 ")
-    }
-
-    /// A pane stays in copy mode while zooming, unzooming and splitting
-    /// resize it. Resizing the copy mode redraws it, and the redraw's
-    /// SelectionChanged reaches the window while it is resizing the pane.
-    #[test]
-    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
-    fn a_pane_in_copy_mode_survives_resizes() {
-        headless::run("window::tests::copy_mode_resized_in_sway");
-    }
-
-    #[test]
-    #[ignore = "run in a headless sway by a_pane_in_copy_mode_survives_resizes"]
-    fn copy_mode_resized_in_sway() {
-        let mut tapust = Tapust::start(COMMAND, None);
-        let win = first_window(&tapust);
-        let cols = |pane: PaneId| -> Option<u16> {
-            let st = win.state.borrow();
-            st.panes.get(&pane).and_then(|p| p.io.as_ref()).map(|io| io.shared.term.lock().cols())
-        };
-        win.command(split());
-        let pane = win.state.borrow().session.active_pane();
-        tapust.wait_until("the split's program", || cols(pane).is_some());
-        win.command(Command::CopyMode { page_up: false });
-        let surface = win.state.borrow().panes[&pane].surface.clone();
-        assert!(surface.in_copy_mode());
-
-        let mut width = cols(pane);
-        for (what, command) in [("zoomed", Command::ZoomPane), ("unzoomed", Command::ZoomPane), ("split", split())] {
-            win.command(command);
-            tapust.wait_until(what, || cols(pane) != width);
-            width = cols(pane);
-            assert!(surface.in_copy_mode(), "{what}: the pane left copy mode");
-        }
-    }
-
-    /// A layout's windows, tabs, splits and directories are restored: the
-    /// application reports the layout it was given, first from the
-    /// directories the panes start in and, once every tab was shown, from
-    /// where their programs run.
-    #[test]
-    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
-    fn a_layout_is_restored() {
-        headless::run("window::tests::layout_restored_in_sway");
-    }
-
-    #[test]
-    #[ignore = "run in a headless sway by a_layout_is_restored"]
-    fn layout_restored_in_sway() {
-        use crate::layout::{Layout, Tree};
-
-        let config_home = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory"));
-        let dirs = config_home.parent().expect("the test's directory").join("dirs");
-        let dir = |name: &str| {
-            let dir = dirs.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            Tree::Pane(Some(dir))
-        };
-        let split = |horizontal, ratio, first, second| Tree::Split {
-            horizontal,
-            ratio,
-            first: Box::new(first),
-            second: Box::new(second),
-        };
-        let layout = Layout {
-            windows: vec![
-                vec![split(true, 0.25, dir("a"), split(false, 0.75, dir("b"), dir("c d"))), dir("e")],
-                vec![dir("f")],
-            ],
-        };
-        let mut tapust = Tapust::start(COMMAND, Some(layout.clone()));
-        let app = tapust.app();
-        assert_eq!(app.layout(), layout);
-
-        let windows = app.windows();
-        assert_eq!(windows.len(), 2);
-        for win in &windows {
-            let tabs = win.state.borrow().session.windows();
-            for tab in tabs {
-                win.command(Command::SelectWindow(tab.index));
-                let started = || {
-                    let st = win.state.borrow();
-                    tab.panes.iter().all(|p| st.panes.get(&p.pane).is_some_and(|pane| pane.io.is_some()))
+        #[test]
+        #[ignore = "run in a headless sway by a_held_key_repeats_its_binding"]
+        fn held_key_in_sway() {
+            use winit::keyboard::{KeyCode, KeyLocation};
+            let mut tapust = Tapust::start(COMMAND, None);
+            let win = first_window(&tapust);
+            win.command(split());
+            tapust.wait_until("the split shown", || placed(&win).len() == 2);
+            let pane = win.state.borrow().session.active_pane();
+            let divider = || win.geometry.borrow().dividers[0].rect.0;
+            // A press as the keyboard handler makes it, through the held key.
+            let press = |text: &str, code: KeyCode, mods: ModifiersState| {
+                let press = Press {
+                    key: Key::Character(text.into()),
+                    code: Some(code),
+                    location: KeyLocation::Standard,
+                    mods,
+                    consumed: mods & ModifiersState::SHIFT,
+                    unshifted: text.to_lowercase().chars().next(),
                 };
-                tapust.wait_until("the tab's programs", started);
+                let repeat = win.held_key.pressed(PhysicalKey::Code(code), false);
+                win.key(pane, press, None, repeat);
+            };
+            press("b", KeyCode::KeyB, ModifiersState::CONTROL);
+            win.held_key.released(PhysicalKey::Code(KeyCode::KeyB));
+            // After the prefix keys are commands, which no input method takes.
+            assert!(!win.ime_on.get(), "the input method is off after the prefix");
+            let start = divider();
+            press("L", KeyCode::KeyL, ModifiersState::SHIFT);
+            tapust.wait_until("the first resize", || divider() != start);
+            let step = divider() - start;
+            assert!(step > 0, "prefix L moves the divider right");
+            // Past tmux's repeat time, as a key's first repeat comes after its delay.
+            std::thread::sleep(Duration::from_millis(700));
+            for _ in 0..3 {
+                press("L", KeyCode::KeyL, ModifiersState::SHIFT);
             }
+            win.held_key.released(PhysicalKey::Code(KeyCode::KeyL));
+            // Each resize moves the divider by the same cells, give or take a
+            // pixel of rounding.
+            tapust.wait_until("three more resizes", || (divider() - start - 4 * step).abs() <= 3);
+            // The repeat time over, keys are text again.
+            tapust.wait_until("the input method back on", || win.ime_on.get());
         }
-        tapust.wait_until("the programs in their directories", || app.layout() == layout);
-    }
 
-    /// previous_tab and next_tab select the tab before and after, wrapping
-    /// around as ghostty's do, and the window shows it; with one tab they
-    /// do nothing, so that a performable binding's key goes on.
-    #[test]
-    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
-    fn previous_and_next_tab_wrap_around() {
-        headless::run("window::tests::tabs_switched_in_sway");
-    }
+        /// What every pane runs in the headless sway: 30 lines of text, then
+        /// nothing while the test runs.
+        const COMMAND: &str = "printf 'line %s of the pane\\n' $(seq 30); exec sleep 60";
 
-    #[test]
-    #[ignore = "run in a headless sway by previous_and_next_tab_wrap_around"]
-    fn tabs_switched_in_sway() {
-        let mut tapust = Tapust::start(COMMAND, None);
-        let win = first_window(&tapust);
-        let active = || win.state.borrow().session.active_pane();
-        let tab = || win.state.borrow().session.windows().iter().position(|w| w.active);
-        let first = active();
-        assert!(!win.perform(first, Binding::Tab { next: true }));
-        assert!(!win.perform(first, Binding::Tab { next: false }));
-
-        let mut panes = vec![first];
-        for _ in 2..=3 {
-            win.command(Command::NewWindow { cwd_of_active: false, at: NewAt::AfterLast });
-            let pane = active();
-            tapust.wait_until("the new tab shown", || placed(&win) == [pane]);
-            panes.push(pane);
+        fn first_window(tapust: &Tapust) -> Rc<Window> {
+            tapust.app().windows()[0].clone()
         }
-        assert_eq!(tab(), Some(2));
-        for (next, position) in [(true, 0), (true, 1), (false, 0), (false, 2), (false, 1)] {
-            assert!(win.perform(active(), Binding::Tab { next }));
-            assert_eq!(tab(), Some(position), "next: {next}");
-            let pane = panes[position];
-            assert_eq!(active(), pane, "the session's window, next: {next}");
-            tapust.wait_until(&format!("tab {position} shown"), || placed(&win) == [pane]);
+
+        fn split() -> Command {
+            Command::SplitWindow { horizontal: true, before: false, full: false, cwd_of_active: true }
         }
-    }
 
-    /// The panes of a tab selected again draw their content, also the one
-    /// moved into a split: each pane's rectangle of the window's frame has
-    /// its text, as bright as when the tab was set up.
-    #[test]
-    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
-    fn panes_of_a_tab_selected_again_draw_their_content() {
-        headless::run("window::tests::tabs_drawn_in_sway");
-    }
-
-    #[test]
-    #[ignore = "run in a headless sway by panes_of_a_tab_selected_again_draw_their_content"]
-    fn tabs_drawn_in_sway() {
-        let mut tapust = Tapust::start(COMMAND, None);
-        let win = first_window(&tapust);
-        let readable = win.os.borrow().as_ref().is_some_and(|os| os.surface.config().usage.contains(wgpu::TextureUsages::COPY_SRC));
-        assert!(readable, "the window's frames cannot be read back");
-        let frames = || win.shown.borrow().frames;
-        // The bright pixels of each pane of the current tab, once a frame
-        // showed them all with their text and no resize overlay, and no
-        // frame followed for a while.
-        let drawn = |tapust: &mut Tapust, what: &str| -> HashMap<PaneId, usize> {
-            let mut panes = tab_panes(&win);
-            panes.sort_unstable();
-            let surfaces: Vec<Rc<Surface>> = panes.iter().map(|p| win.state.borrow().panes[p].surface.clone()).collect();
-            tapust.wait_until(what, || {
-                let mut shown: Vec<PaneId> = win.shown.borrow().bright.keys().copied().collect();
-                shown.sort_unstable();
-                shown == panes
-                    && panes.iter().all(|&p| printed(&win, p))
-                    && surfaces.iter().all(|s| s.overlays().resize.is_none())
-            });
-            tapust.settle(frames);
-            let bright = win.shown.borrow().bright.clone();
-            for surface in &surfaces {
-                // A cursor or a label lights a cell or a few, the text far more.
-                let (cw, ch) = surface.cell_size().expect("the pane's cell size");
-                let count = bright[&surface.pane];
-                assert!(count > (10 * cw * ch) as usize, "{what}: pane {} has {count} bright pixels", surface.pane);
-            }
-            bright
-        };
-        let first = win.state.borrow().session.current();
-        // The tab bar shows from the second tab on, which makes the first's
-        // panes smaller: both tabs are set up with it.
-        win.command(Command::NewWindow { cwd_of_active: false, at: NewAt::AfterLast });
-        let second = win.state.borrow().session.current();
-        win.command(Command::SelectWindow(first));
-        win.command(split());
-        let first_drawn = drawn(&mut tapust, "the first tab split");
-        win.command(Command::SelectWindow(second));
-        drawn(&mut tapust, "the second tab");
-        // Its pane moves to the left of the split.
-        win.command(split());
-        let second_drawn = drawn(&mut tapust, "the second tab split");
-        eprintln!("bright pixels when set up: {first_drawn:?}, {second_drawn:?}");
-        for round in 0..6 {
-            let (index, expected) = if round % 2 == 0 { (first, &first_drawn) } else { (second, &second_drawn) };
-            win.command(Command::SelectWindow(index));
-            let bright = drawn(&mut tapust, &format!("the tab selected again (round {round})"));
-            eprintln!("round {round}: {bright:?}");
-            for (pane, &count) in expected {
-                let now = bright[pane];
-                assert!(now * 10 >= count * 9, "pane {pane} has {now} bright pixels, {count} when set up (round {round})");
-            }
-        }
-    }
-
-    /// A pane shown again draws itself, also without the keyboard focus,
-    /// as the panes beside the active one in a tab that gets selected: the
-    /// headless sway gives the window no keyboard.
-    #[test]
-    #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
-    fn a_pane_shown_again_draws_itself() {
-        headless::run("window::tests::shown_again_in_sway");
-    }
-
-    #[test]
-    #[ignore = "run in a headless sway by a_pane_shown_again_draws_itself"]
-    fn shown_again_in_sway() {
-        let mut tapust = Tapust::start(COMMAND, None);
-        let win = first_window(&tapust);
-        let (index, pane) = {
+        /// The panes of the window's current tab.
+        fn tab_panes(win: &Window) -> Vec<PaneId> {
             let st = win.state.borrow();
-            (st.session.current(), st.session.active_pane())
-        };
-        let surface = win.state.borrow().panes[&pane].surface.clone();
-        tapust.wait_until("the first frame", || surface.renders.get() > 0);
-        tapust.settle(|| surface.renders.get());
-        assert!(!surface.focused.get(), "the pane has the focus");
-        win.command(Command::NewWindow { cwd_of_active: false, at: NewAt::AfterLast });
-        let other = win.state.borrow().session.current();
-        for round in 0..5 {
-            win.command(Command::SelectWindow(other));
-            tapust.wait_until("the pane hidden", || !placed(&win).contains(&pane));
+            let mut panes = Vec::new();
+            st.session.tree(st.session.current()).expect("the current tab").0.leaves(&mut panes);
+            panes
+        }
+
+        /// The panes the window lays out.
+        fn placed(win: &Window) -> Vec<PaneId> {
+            win.geometry.borrow().panes.iter().map(|(id, _)| *id).collect()
+        }
+
+        /// The pane's program printed COMMAND's last line.
+        fn printed(win: &Window, pane: PaneId) -> bool {
+            let st = win.state.borrow();
+            let Some(io) = st.panes.get(&pane).and_then(|p| p.io.as_ref()) else { return false };
+            let term = io.shared.term.lock();
+            let y = term.cursor().y;
+            y > 0 && term.row(y - 1).iter().filter_map(|c| c.char()).collect::<String>().starts_with("line 30 ")
+        }
+
+        /// A pane stays in copy mode while zooming, unzooming and splitting
+        /// resize it. Resizing the copy mode redraws it, and the redraw's
+        /// SelectionChanged reaches the window while it is resizing the pane.
+        #[test]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+        fn a_pane_in_copy_mode_survives_resizes() {
+            headless::run("window::tests::sway::copy_mode_resized_in_sway");
+        }
+
+        #[test]
+        #[ignore = "run in a headless sway by a_pane_in_copy_mode_survives_resizes"]
+        fn copy_mode_resized_in_sway() {
+            let mut tapust = Tapust::start(COMMAND, None);
+            let win = first_window(&tapust);
+            let cols = |pane: PaneId| -> Option<u16> {
+                let st = win.state.borrow();
+                st.panes.get(&pane).and_then(|p| p.io.as_ref()).map(|io| io.shared.term.lock().cols())
+            };
+            win.command(split());
+            let pane = win.state.borrow().session.active_pane();
+            tapust.wait_until("the split's program", || cols(pane).is_some());
+            win.command(Command::CopyMode { page_up: false });
+            let surface = win.state.borrow().panes[&pane].surface.clone();
+            assert!(surface.in_copy_mode());
+
+            let mut width = cols(pane);
+            for (what, command) in [("zoomed", Command::ZoomPane), ("unzoomed", Command::ZoomPane), ("split", split())] {
+                win.command(command);
+                tapust.wait_until(what, || cols(pane) != width);
+                width = cols(pane);
+                assert!(surface.in_copy_mode(), "{what}: the pane left copy mode");
+            }
+        }
+
+        /// A layout's windows, tabs, splits and directories are restored: the
+        /// application reports the layout it was given, first from the
+        /// directories the panes start in and, once every tab was shown, from
+        /// where their programs run.
+        #[test]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+        fn a_layout_is_restored() {
+            headless::run("window::tests::sway::layout_restored_in_sway");
+        }
+
+        #[test]
+        #[ignore = "run in a headless sway by a_layout_is_restored"]
+        fn layout_restored_in_sway() {
+            use crate::layout::{Layout, Tree};
+
+            let config_home = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory"));
+            let dirs = config_home.parent().expect("the test's directory").join("dirs");
+            let dir = |name: &str| {
+                let dir = dirs.join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                Tree::Pane(Some(dir))
+            };
+            let split = |horizontal, ratio, first, second| Tree::Split {
+                horizontal,
+                ratio,
+                first: Box::new(first),
+                second: Box::new(second),
+            };
+            let layout = Layout {
+                windows: vec![
+                    vec![split(true, 0.25, dir("a"), split(false, 0.75, dir("b"), dir("c d"))), dir("e")],
+                    vec![dir("f")],
+                ],
+            };
+            let mut tapust = Tapust::start(COMMAND, Some(layout.clone()));
+            let app = tapust.app();
+            assert_eq!(app.layout(), layout);
+
+            let windows = app.windows();
+            assert_eq!(windows.len(), 2);
+            for win in &windows {
+                let tabs = win.state.borrow().session.windows();
+                for tab in tabs {
+                    win.command(Command::SelectWindow(tab.index));
+                    let started = || {
+                        let st = win.state.borrow();
+                        tab.panes.iter().all(|p| st.panes.get(&p.pane).is_some_and(|pane| pane.io.is_some()))
+                    };
+                    tapust.wait_until("the tab's programs", started);
+                }
+            }
+            tapust.wait_until("the programs in their directories", || app.layout() == layout);
+        }
+
+        /// previous_tab and next_tab select the tab before and after, wrapping
+        /// around as ghostty's do, and the window shows it; with one tab they
+        /// do nothing, so that a performable binding's key goes on.
+        #[test]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+        fn previous_and_next_tab_wrap_around() {
+            headless::run("window::tests::sway::tabs_switched_in_sway");
+        }
+
+        #[test]
+        #[ignore = "run in a headless sway by previous_and_next_tab_wrap_around"]
+        fn tabs_switched_in_sway() {
+            let mut tapust = Tapust::start(COMMAND, None);
+            let win = first_window(&tapust);
+            let active = || win.state.borrow().session.active_pane();
+            let tab = || win.state.borrow().session.windows().iter().position(|w| w.active);
+            let first = active();
+            assert!(!win.perform(first, Binding::Tab { next: true }));
+            assert!(!win.perform(first, Binding::Tab { next: false }));
+
+            let mut panes = vec![first];
+            for _ in 2..=3 {
+                win.command(Command::NewWindow { cwd_of_active: false, at: NewAt::AfterLast });
+                let pane = active();
+                tapust.wait_until("the new tab shown", || placed(&win) == [pane]);
+                panes.push(pane);
+            }
+            assert_eq!(tab(), Some(2));
+            for (next, position) in [(true, 0), (true, 1), (false, 0), (false, 2), (false, 1)] {
+                assert!(win.perform(active(), Binding::Tab { next }));
+                assert_eq!(tab(), Some(position), "next: {next}");
+                let pane = panes[position];
+                assert_eq!(active(), pane, "the session's window, next: {next}");
+                tapust.wait_until(&format!("tab {position} shown"), || placed(&win) == [pane]);
+            }
+        }
+
+        /// The panes of a tab selected again draw their content, also the one
+        /// moved into a split: each pane's rectangle of the window's frame has
+        /// its text, as bright as when the tab was set up.
+        #[test]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+        fn panes_of_a_tab_selected_again_draw_their_content() {
+            headless::run("window::tests::sway::tabs_drawn_in_sway");
+        }
+
+        #[test]
+        #[ignore = "run in a headless sway by panes_of_a_tab_selected_again_draw_their_content"]
+        fn tabs_drawn_in_sway() {
+            let mut tapust = Tapust::start(COMMAND, None);
+            let win = first_window(&tapust);
+            let readable = win.os.borrow().as_ref().is_some_and(|os| os.surface.config().usage.contains(wgpu::TextureUsages::COPY_SRC));
+            assert!(readable, "the window's frames cannot be read back");
+            let frames = || win.shown.borrow().frames;
+            // The bright pixels of each pane of the current tab, once a frame
+            // showed them all with their text and no resize overlay, and no
+            // frame followed for a while.
+            let drawn = |tapust: &mut Tapust, what: &str| -> HashMap<PaneId, usize> {
+                let mut panes = tab_panes(&win);
+                panes.sort_unstable();
+                let surfaces: Vec<Rc<Surface>> = panes.iter().map(|p| win.state.borrow().panes[p].surface.clone()).collect();
+                tapust.wait_until(what, || {
+                    let mut shown: Vec<PaneId> = win.shown.borrow().bright.keys().copied().collect();
+                    shown.sort_unstable();
+                    shown == panes
+                        && panes.iter().all(|&p| printed(&win, p))
+                        && surfaces.iter().all(|s| s.overlays().resize.is_none())
+                });
+                tapust.settle(frames);
+                let bright = win.shown.borrow().bright.clone();
+                for surface in &surfaces {
+                    // A cursor or a label lights a cell or a few, the text far more.
+                    let (cw, ch) = surface.cell_size().expect("the pane's cell size");
+                    let count = bright[&surface.pane];
+                    assert!(count > (10 * cw * ch) as usize, "{what}: pane {} has {count} bright pixels", surface.pane);
+                }
+                bright
+            };
+            let first = win.state.borrow().session.current();
+            // The tab bar shows from the second tab on, which makes the first's
+            // panes smaller: both tabs are set up with it.
+            win.command(Command::NewWindow { cwd_of_active: false, at: NewAt::AfterLast });
+            let second = win.state.borrow().session.current();
+            win.command(Command::SelectWindow(first));
+            win.command(split());
+            let first_drawn = drawn(&mut tapust, "the first tab split");
+            win.command(Command::SelectWindow(second));
+            drawn(&mut tapust, "the second tab");
+            // Its pane moves to the left of the split.
+            win.command(split());
+            let second_drawn = drawn(&mut tapust, "the second tab split");
+            eprintln!("bright pixels when set up: {first_drawn:?}, {second_drawn:?}");
+            for round in 0..6 {
+                let (index, expected) = if round % 2 == 0 { (first, &first_drawn) } else { (second, &second_drawn) };
+                win.command(Command::SelectWindow(index));
+                let bright = drawn(&mut tapust, &format!("the tab selected again (round {round})"));
+                eprintln!("round {round}: {bright:?}");
+                for (pane, &count) in expected {
+                    let now = bright[pane];
+                    assert!(now * 10 >= count * 9, "pane {pane} has {now} bright pixels, {count} when set up (round {round})");
+                }
+            }
+        }
+
+        /// A pane shown again draws itself, also without the keyboard focus,
+        /// as the panes beside the active one in a tab that gets selected: the
+        /// headless sway gives the window no keyboard.
+        #[test]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+        fn a_pane_shown_again_draws_itself() {
+            headless::run("window::tests::sway::shown_again_in_sway");
+        }
+
+        #[test]
+        #[ignore = "run in a headless sway by a_pane_shown_again_draws_itself"]
+        fn shown_again_in_sway() {
+            let mut tapust = Tapust::start(COMMAND, None);
+            let win = first_window(&tapust);
+            let (index, pane) = {
+                let st = win.state.borrow();
+                (st.session.current(), st.session.active_pane())
+            };
+            let surface = win.state.borrow().panes[&pane].surface.clone();
+            tapust.wait_until("the first frame", || surface.renders.get() > 0);
             tapust.settle(|| surface.renders.get());
-            let before = surface.renders.get();
-            win.command(Command::SelectWindow(index));
-            tapust.wait_until(&format!("a frame of the pane shown again (round {round})"), || surface.renders.get() > before);
-            tapust.settle(|| surface.renders.get());
+            assert!(!surface.focused.get(), "the pane has the focus");
+            win.command(Command::NewWindow { cwd_of_active: false, at: NewAt::AfterLast });
+            let other = win.state.borrow().session.current();
+            for round in 0..5 {
+                win.command(Command::SelectWindow(other));
+                tapust.wait_until("the pane hidden", || !placed(&win).contains(&pane));
+                tapust.settle(|| surface.renders.get());
+                let before = surface.renders.get();
+                win.command(Command::SelectWindow(index));
+                tapust.wait_until(&format!("a frame of the pane shown again (round {round})"), || surface.renders.get() > before);
+                tapust.settle(|| surface.renders.get());
+            }
         }
     }
 }

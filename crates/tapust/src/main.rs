@@ -11,7 +11,7 @@ mod config;
 mod control;
 mod copy;
 mod edit;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod headless;
 mod input;
 mod layout;

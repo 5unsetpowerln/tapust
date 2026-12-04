@@ -1,6 +1,8 @@
 //! A real window on the Wayland display of the environment. Run in a
 //! Wayland session: `cargo test -p tapust-render --test window -- --ignored --nocapture`.
 
+#![cfg(target_os = "linux")]
+
 use std::sync::Arc;
 
 use render::frame::{Frame, Grid, Rect};
