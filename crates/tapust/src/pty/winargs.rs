@@ -93,3 +93,49 @@ pub fn share_with_wsl(vars: &mut Vec<(OsString, OsString)>, names: &[&str]) {
 pub fn sort(vars: &mut [(OsString, OsString)]) {
     vars.sort_by_key(|(name, _)| name.to_string_lossy().to_uppercase());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_lines_split_back_into_their_arguments() {
+        assert_eq!(command_line(&["cmd.exe", "/c", "dir"]), "cmd.exe /c dir");
+        assert_eq!(command_line(&["a b", ""]), r#""a b" """#);
+        // Backslashes stay literal unless a quote follows.
+        assert_eq!(command_line(&[r"C:\Windows\a"]), r"C:\Windows\a");
+        assert_eq!(command_line(&[r#"say "hi""#]), r#""say \"hi\"""#);
+        assert_eq!(command_line(&[r#"a\"b"#]), r#""a\\\"b""#);
+        // Before the closing quote they are doubled.
+        assert_eq!(command_line(&[r"C:\Program Files\x\"]), r#""C:\Program Files\x\\""#);
+    }
+
+    #[test]
+    fn panes_are_named_after_the_program() {
+        assert_eq!(program_name(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#), "pwsh");
+        assert_eq!(program_name("wsl.exe -d Ubuntu"), "wsl");
+        assert_eq!(program_name(r"C:\Windows\System32\CMD.EXE"), "CMD");
+        assert_eq!(program_name("nu"), "nu");
+    }
+
+    #[test]
+    fn variables_are_set_without_regard_to_case_and_sorted() {
+        let mut vars: Vec<(OsString, OsString)> =
+            [("Path", "C:\\bin"), ("term", "dumb"), ("TMUX", "x"), ("alpha", "1")].map(|(n, v)| (n.into(), v.into())).into();
+        set_var(&mut vars, "TERM", "xterm-256color");
+        remove_var(&mut vars, "tmux");
+        sort(&mut vars);
+        let names: Vec<_> = vars.iter().map(|(n, v)| format!("{}={}", n.to_string_lossy(), v.to_string_lossy())).collect();
+        assert_eq!(names, ["alpha=1", "Path=C:\\bin", "TERM=xterm-256color"]);
+    }
+
+    #[test]
+    fn wsl_gets_the_terminal_variables_besides_its_own() {
+        let mut vars = vec![("WSLENV".into(), "USERPROFILE/p:term".into())];
+        share_with_wsl(&mut vars, &["TERM", "COLORTERM"]);
+        assert_eq!(vars, [("WSLENV".into(), "USERPROFILE/p:term:COLORTERM".into())]);
+        let mut vars = Vec::new();
+        share_with_wsl(&mut vars, &["TERM"]);
+        assert_eq!(vars, [("WSLENV".into(), "TERM".into())]);
+    }
+}
