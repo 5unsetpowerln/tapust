@@ -30,6 +30,13 @@ pub enum Command {
     Direct(Vec<String>),
 }
 
+/// tapust's `profile`: a named program that a new pane can start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    pub command: Command,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkingDirectory {
     /// The directory tapust was started in.
@@ -155,6 +162,11 @@ pub struct Config {
     pub window_padding_color: PaddingColor,
     /// `command`: unset, the login shell as a login shell.
     pub command: Option<Command>,
+    /// `profile = NAME = COMMAND`, tapust's, repeatable: the programs a new
+    /// pane chooses from, in this order; COMMAND is read as `command`.
+    pub profiles: Vec<Profile>,
+    /// `default-profile`, tapust's: the profile chosen until another is.
+    pub default_profile: Option<String>,
     pub working_directory: WorkingDirectory,
     pub copy_on_select: CopyOnSelect,
     pub confirm_close_surface: ConfirmClose,
@@ -203,6 +215,8 @@ impl Default for Config {
             window_padding_balance: PaddingBalance::False,
             window_padding_color: PaddingColor::Background,
             command: None,
+            profiles: Vec::new(),
+            default_profile: None,
             // Windows Terminal starts its profiles in %USERPROFILE%; a
             // program started from the Start menu has no directory of the
             // user's to inherit.
@@ -489,6 +503,23 @@ impl Loader<'_> {
                 }
             }
             "command" => c.command = optional(value, command)?,
+            "profile" => match required(value)? {
+                "" => c.profiles.clear(),
+                entry => {
+                    let (name, line) = entry.split_once('=').ok_or(Error::Invalid)?;
+                    let name = name.trim();
+                    if name.is_empty() {
+                        return Err(Error::Invalid);
+                    }
+                    let command = command(line)?;
+                    // A name set again keeps its place with the new command.
+                    match c.profiles.iter_mut().find(|p| p.name == name) {
+                        Some(profile) => profile.command = command,
+                        None => c.profiles.push(Profile { name: name.to_owned(), command }),
+                    }
+                }
+            },
+            "default-profile" => c.default_profile = optional(value, |v| Ok(v.to_owned()))?,
             "working-directory" => {
                 c.working_directory = or_default(value, default.working_directory, working_directory)?
             }
