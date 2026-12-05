@@ -107,11 +107,38 @@ fn found() -> (Vec<Profile>, usize) {
     (Vec::new(), 0)
 }
 
-/// The shells on this Windows system, looked for once.
+/// The shells on this Windows system as last found, and the default
+/// among them.
+#[cfg(windows)]
+static FOUND: std::sync::Mutex<Option<(Vec<Profile>, usize)>> = std::sync::Mutex::new(None);
+
+/// The shells on this Windows system as last found, looked for the first
+/// time they are needed.
 #[cfg(windows)]
 fn found() -> (Vec<Profile>, usize) {
-    static FOUND: std::sync::OnceLock<(Vec<Profile>, usize)> = std::sync::OnceLock::new();
-    FOUND.get_or_init(windows::find).clone()
+    FOUND.lock().unwrap().get_or_insert_with(windows::find).clone()
+}
+
+/// Looks for the system's profiles again on another thread, for the
+/// programs installed or removed since (a WSL distribution, PowerShell 7),
+/// and runs `changed` on the main thread when they differ from those last
+/// found. Configured profiles, and systems where none are found, have
+/// nothing to look for.
+pub fn refresh(config: &Config, changed: fn()) {
+    #[cfg(windows)]
+    if config.profiles.is_empty() {
+        let _ = std::thread::Builder::new().name("profiles".into()).spawn(move || {
+            let fresh = windows::find();
+            let mut found = FOUND.lock().unwrap();
+            if found.as_ref() != Some(&fresh) {
+                *found = Some(fresh);
+                drop(found);
+                crate::mainloop::call(changed);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (config, changed);
 }
 
 /// A PowerShell 7 found on Windows, which Windows Terminal ranks and names

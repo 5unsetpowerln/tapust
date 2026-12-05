@@ -217,6 +217,8 @@ enum ListKind {
 struct List {
     kind: ListKind,
     entries: Vec<palette::Entry>,
+    /// The profiles the entries start, by index.
+    profiles: Vec<Profile>,
     query: LineEdit,
     shown: Vec<usize>,
     selected: usize,
@@ -312,7 +314,7 @@ pub struct Window {
     /// The input method is on: it takes the keys meant as text.
     ime_on: Cell<bool>,
     /// The profile that the next new pane starts, chosen in the palette.
-    next_profile: Cell<Option<usize>>,
+    next_profile: RefCell<Option<Profile>>,
     /// The input method's cursor area last given: giving it commits the
     /// text input's state, which mutter answers with the preedit again, so
     /// an unchanged one is not given again (as GTK).
@@ -519,7 +521,7 @@ impl Window {
             grab: Cell::new(None),
             scrollbar_over: Cell::new(None),
             ime_on: Cell::new(true),
-            next_profile: Cell::new(None),
+            next_profile: RefCell::new(None),
             ime_area: Cell::new(None),
             tab_scroll: Cell::new((0, None)),
             tab_ranges: RefCell::new(Vec::new()),
@@ -867,12 +869,51 @@ impl Window {
     /// ghostty's toggleCommandPalette: ctrl+shift+p in the palette closes
     /// it. Its entries run on `pane`, where it was opened.
     fn open_palette(self: &Rc<Self>, pane: PaneId) {
+        let kind = ListKind::Palette(pane);
+        let Some((entries, selected, profiles)) = self.list_entries(&kind) else { return };
+        self.show_list(kind, entries, selected, profiles);
+        crate::profiles::refresh(&self.app.config(), crate::app::profiles_found);
+    }
+
+    /// The entries of a list of `kind` that profiles are part of, the
+    /// entry selected first, and the profiles they start (by their index):
+    /// the profile list's, or the command palette's commands, profiles and
+    /// terminals.
+    fn list_entries(&self, kind: &ListKind) -> Option<(Vec<palette::Entry>, usize, Vec<Profile>)> {
         let config = self.app.config();
-        let mut entries = palette::commands(&config, self.app.prefix());
-        entries.extend(palette::profile_commands(&crate::profiles::profiles(&config).0));
-        entries.extend(self.app.focus_entries());
-        entries.sort_by(palette::compare);
-        self.show_list(ListKind::Palette(pane), entries, 0);
+        let (profiles, default) = crate::profiles::profiles(&config);
+        match kind {
+            ListKind::Profiles(_) => Some((palette::profile_choices(&profiles), default, profiles)),
+            ListKind::Palette(_) => {
+                let mut entries = palette::commands(&config, self.app.prefix());
+                entries.extend(palette::profile_commands(&profiles));
+                entries.extend(self.app.focus_entries());
+                entries.sort_by(palette::compare);
+                Some((entries, 0, profiles))
+            }
+            ListKind::TabOverview => None,
+        }
+    }
+
+    /// The system's profiles were found again and changed: an open profile
+    /// list or command palette shows them, keeping what was typed and the
+    /// selected row.
+    pub fn profiles_found(self: &Rc<Self>) {
+        let mut modal = self.modal.borrow_mut();
+        let Some(Modal::List(list)) = modal.as_mut() else { return };
+        let Some((entries, default, profiles)) = self.list_entries(&list.kind) else { return };
+        let selected = list.shown.get(list.selected).map(|&i| list.entries[i].title.clone());
+        list.entries = entries;
+        list.profiles = profiles;
+        list.shown = palette::filter(&list.entries, list.query.text());
+        if list.bold.is_some() {
+            list.bold = Some(default);
+        }
+        let first = list.bold.and_then(|bold| list.shown.iter().position(|&i| i == bold)).unwrap_or(0);
+        let kept = selected.and_then(|title| list.shown.iter().position(|&i| list.entries[i].title == title));
+        list.selected = kept.unwrap_or(first);
+        drop(modal);
+        self.dirty.set(true);
     }
 
     /// libadwaita's tab overview, as a list of the tabs to choose from.
@@ -902,26 +943,27 @@ impl Window {
             run: Run::Action(Action::NewTab),
             order: u64::MAX,
         });
-        self.show_list(ListKind::TabOverview, entries, selected);
+        self.show_list(ListKind::TabOverview, entries, selected, Vec::new());
     }
 
     /// The profile list for `pane`, which starts the one chosen; the
-    /// default is selected and in bold.
+    /// default is selected and in bold. It opens with the profiles last
+    /// found and shows those found again as soon as they are.
     fn choose_profile(self: &Rc<Self>, pane: PaneId) {
-        let (profiles, default) = crate::profiles::profiles(&self.app.config());
-        self.show_list(ListKind::Profiles(pane), palette::profile_choices(&profiles), default);
+        let kind = ListKind::Profiles(pane);
+        let Some((entries, default, profiles)) = self.list_entries(&kind) else { return };
+        self.show_list(kind, entries, default, profiles);
+        crate::profiles::refresh(&self.app.config(), crate::app::profiles_found);
     }
 
     /// Starts `profile` in the waiting `pane`, at once if it has its size.
-    fn start_profile(self: &Rc<Self>, pane: PaneId, profile: usize) {
-        let (profiles, _) = crate::profiles::profiles(&self.app.config());
-        let Some(profile) = profiles.get(profile) else { return };
+    fn start_profile(self: &Rc<Self>, pane: PaneId, profile: Profile) {
         {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
             let Some(p) = st.panes.get_mut(&pane) else { return };
             p.program = Some(profile.program_in(p.pwd.as_deref()));
-            p.profile = Some(profile.clone());
+            p.profile = Some(profile);
             if let Some(Some((cols, rows, cell))) = p.choosing.take() {
                 self.spawn(st, pane, cols, rows, cell);
             }
@@ -929,16 +971,19 @@ impl Window {
         self.queue_reconcile();
     }
 
-    fn show_list(self: &Rc<Self>, kind: ListKind, entries: Vec<palette::Entry>, selected: usize) {
+    /// Shows a list of `entries`, `selected` first; the entries that start a
+    /// profile start the one of `profiles` they name.
+    fn show_list(self: &Rc<Self>, kind: ListKind, entries: Vec<palette::Entry>, selected: usize, profiles: Vec<Profile>) {
         let shown = palette::filter(&entries, "");
         let bold = matches!(kind, ListKind::Profiles(_)).then_some(selected);
-        let list = List { kind, entries, query: LineEdit::default(), shown, selected, scroll: 0, fit: 1, bold };
+        let list = List { kind, entries, profiles, query: LineEdit::default(), shown, selected, scroll: 0, fit: 1, bold };
         self.show_modal(Modal::List(list));
     }
 
-    /// Runs a command palette entry as its key binding or menu item does;
-    /// nothing runs on a pane that went away while the palette was open.
-    fn run_entry(self: &Rc<Self>, pane: Option<PaneId>, run: Run) {
+    /// Runs a command palette entry as its key binding or menu item does,
+    /// with the profile it names, if any; nothing runs on a pane that went
+    /// away while the palette was open.
+    fn run_entry(self: &Rc<Self>, pane: Option<PaneId>, run: Run, profile: Option<Profile>) {
         let pane = pane.unwrap_or_else(|| self.state.borrow().session.active_pane());
         if !self.state.borrow().panes.contains_key(&pane) && !matches!(run, Run::Tab(_)) {
             return;
@@ -953,15 +998,19 @@ impl Window {
                 self.queue_reconcile();
                 self.schedule_tick();
             }
-            Run::Profile { key, profile } => {
-                self.next_profile.set(Some(profile));
+            Run::Profile { key, .. } => {
+                *self.next_profile.borrow_mut() = profile;
                 let effects = self.state.borrow_mut().session.run_prefix_binding(key, Instant::now());
                 self.apply(effects);
-                self.next_profile.set(None);
+                self.next_profile.borrow_mut().take();
                 self.queue_reconcile();
                 self.schedule_tick();
             }
-            Run::ChooseProfile(profile) => self.start_profile(pane, profile),
+            Run::ChooseProfile(_) => {
+                if let Some(profile) = profile {
+                    self.start_profile(pane, profile);
+                }
+            }
             Run::Action(action) => self.run_action(action),
             Run::Focus(id) => self.app.present_surface(id),
             Run::Tab(id) => {
@@ -1056,8 +1105,8 @@ impl Window {
         let inherited = (split && config.split_inherit_profile)
             .then(|| parent.and_then(|parent| self.state.borrow().panes.get(&parent)?.profile.clone()))
             .flatten();
-        let profile = match (self.next_profile.take(), inherited) {
-            (Some(i), _) => profiles.get(i).cloned(),
+        let profile = match (self.next_profile.borrow_mut().take(), inherited) {
+            (Some(profile), _) => Some(profile),
             (None, Some(profile)) => Some(profile),
             (None, None) => match crate::profiles::start(profiles.len(), default, restored) {
                 crate::profiles::Start::Configured => None,
@@ -2532,6 +2581,12 @@ impl Window {
         let Some(Modal::List(list)) = self.modal.borrow_mut().take() else { return };
         self.close_modal();
         let run = list.entries[index].run;
+        // The profile the list showed, also when the profiles were found
+        // again since.
+        let profile = match run {
+            Run::Profile { profile, .. } | Run::ChooseProfile(profile) => list.profiles.get(profile).cloned(),
+            _ => None,
+        };
         let pane = match list.kind {
             ListKind::Palette(pane) | ListKind::Profiles(pane) => Some(pane),
             ListKind::TabOverview => None,
@@ -2544,7 +2599,7 @@ impl Window {
             self.queue_reconcile();
             return;
         }
-        self.run_entry(pane, run);
+        self.run_entry(pane, run, profile);
     }
 
     /// The dialog's answer.
@@ -3293,11 +3348,10 @@ impl Window {
             Modal::List(list) => {
                 // The profile list shows each profile's icon, where there are any.
                 let size = ui::list_icon_size(c.cell);
-                let profiles = match list.kind {
-                    ListKind::Profiles(_) => crate::profiles::profiles(&self.app.config()).0,
+                let icons: Vec<_> = match list.kind {
+                    ListKind::Profiles(_) => list.profiles.iter().map(|p| crate::icon::of(p, size)).collect(),
                     _ => Vec::new(),
                 };
-                let icons: Vec<_> = profiles.iter().map(|p| crate::icon::of(p, size)).collect();
                 let rows: Vec<Row> = list
                     .shown
                     .iter()

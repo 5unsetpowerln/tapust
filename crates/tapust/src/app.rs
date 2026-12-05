@@ -523,6 +523,17 @@ pub fn close_all() {
     }
 }
 
+/// Runs on the main thread when the system's profiles were found to have
+/// changed: the open profile lists and command palettes show them.
+pub fn profiles_found() {
+    let app = APP.with(|a| a.borrow().clone());
+    if let Some(app) = app {
+        for window in app.windows() {
+            window.profiles_found();
+        }
+    }
+}
+
 /// Runs on the main thread when a pane's I/O thread has news.
 pub fn wake(pane: PaneId) {
     let app = APP.with(|a| a.borrow().clone());
