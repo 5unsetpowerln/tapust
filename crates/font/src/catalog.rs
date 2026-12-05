@@ -16,7 +16,7 @@
 //! 7. the family name, then the PostScript name, so the order is total.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock};
 
 use fontdb::{Database, Family, ID, Language, Query, Source, Stretch, Style, Weight};
@@ -60,10 +60,13 @@ impl Typeface {
     }
 }
 
+/// Where a face comes from: the bundled fonts, or a scan of the system's,
+/// whose faces' ids are its own.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Origin {
     Bundled,
-    System,
+    /// The scan's generation.
+    System(u64),
 }
 
 static BUNDLED_FONTS: LazyLock<Database> = LazyLock::new(|| {
@@ -74,8 +77,11 @@ static BUNDLED_FONTS: LazyLock<Database> = LazyLock::new(|| {
     db
 });
 
-/// The system's fonts, with what the fallback rule ranks them by.
+/// The system's fonts as one scan found them, with what the fallback rule
+/// ranks them by.
 struct System {
+    /// Tells the scans apart, whose faces' ids are their own.
+    generation: u64,
     db: Database,
     candidates: Vec<Candidate>,
     /// Candidate indices in fallback order for each face, emoji presentation
@@ -83,10 +89,35 @@ struct System {
     orders: [OnceLock<Box<[usize]>>; 16],
 }
 
-static SYSTEM: OnceLock<System> = OnceLock::new();
+/// The last scan of the system's fonts.
+static SYSTEM: Mutex<Option<Arc<System>>> = Mutex::new(None);
 
-fn system() -> &'static System {
-    SYSTEM.get_or_init(System::scan)
+/// The typefaces made, by where their face comes from, its id and the
+/// weight they draw at (0 for a face that is not variable).
+type Typefaces = HashMap<(Origin, ID, u16), Arc<Typeface>>;
+static TYPEFACES: LazyLock<Mutex<Typefaces>> = LazyLock::new(Default::default);
+
+/// The fallback typeface chosen for each character, face and emoji
+/// presentation.
+type Chosen = HashMap<(char, Face, bool), Option<Arc<Typeface>>>;
+static CHOSEN: LazyLock<Mutex<Chosen>> = LazyLock::new(Default::default);
+
+/// The system's fonts as last scanned, scanned the first time they are
+/// needed.
+fn system() -> Arc<System> {
+    SYSTEM.lock().unwrap().get_or_insert_with(|| Arc::new(System::scan())).clone()
+}
+
+/// Scans the system's fonts again, for those installed since the last
+/// scan, and makes later lookups and fallbacks take them; the typefaces in
+/// use keep their fonts.
+fn rescan() -> Arc<System> {
+    let system = Arc::new(System::scan());
+    *SYSTEM.lock().unwrap() = Some(system.clone());
+    let current = Origin::System(system.generation);
+    TYPEFACES.lock().unwrap().retain(|(origin, _, _), _| *origin == Origin::Bundled || *origin == current);
+    CHOSEN.lock().unwrap().clear();
+    system
 }
 
 /// Starts scanning the system's fonts on another thread, so the first
@@ -95,15 +126,22 @@ pub fn warm_up() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         // Without the thread, the first lookup scans.
-        let _ = std::thread::Builder::new().name("font-scan".into()).spawn(system);
+        let _ = std::thread::Builder::new().name("font-scan".into()).spawn(|| {
+            system();
+        });
     });
 }
 
 /// Whether a bundled or installed font has the family `name`, or `name` is
-/// `monospace`, which names the default family.
+/// `monospace`, which names the default family. A family the last scan of
+/// the system's fonts lacks is looked for in a new scan, so that a font
+/// installed while tapust runs is found when the configuration is read
+/// again.
 pub fn family_exists(name: &str) -> bool {
     let name = resolve(name);
-    family_name(&BUNDLED_FONTS, name).is_some() || family_name(&system().db, name).is_some()
+    family_name(&BUNDLED_FONTS, name).is_some()
+        || family_name(&system().db, name).is_some()
+        || family_name(&rescan().db, name).is_some()
 }
 
 fn resolve(name: &str) -> &str {
@@ -134,14 +172,16 @@ fn weight(face: Face) -> u16 {
 /// matches them: the regular one, or the bold one for bold italic.
 pub(crate) fn family(name: &str) -> Result<[Arc<Typeface>; 4], Error> {
     let name = resolve(name);
-    let (origin, db, family) = match family_name(&BUNDLED_FONTS, name) {
-        Some(family) => (Origin::Bundled, &*BUNDLED_FONTS, family),
-        None => {
-            let db = &system().db;
-            let family = family_name(db, name).ok_or_else(|| Error::NoFamily(name.to_owned()))?;
-            (Origin::System, db, family)
-        }
-    };
+    if let Some(family) = family_name(&BUNDLED_FONTS, name) {
+        return faces(Origin::Bundled, &BUNDLED_FONTS, family);
+    }
+    let system = system();
+    let family = family_name(&system.db, name).ok_or_else(|| Error::NoFamily(name.to_owned()))?;
+    faces(Origin::System(system.generation), &system.db, family)
+}
+
+/// The four faces of `family` of `db`, as `family` takes them.
+fn faces(origin: Origin, db: &Database, family: &str) -> Result<[Arc<Typeface>; 4], Error> {
     let face = |face: Face| {
         let query = Query {
             families: &[Family::Name(family)],
@@ -170,8 +210,6 @@ pub(crate) fn symbols() -> Arc<Typeface> {
 /// The typeface of the face `id` of `db` at `weight`, shared by everyone
 /// who asks for it. `weight` sets the weight axis of a variable font.
 fn typeface(origin: Origin, db: &Database, id: ID, weight: u16) -> Option<Arc<Typeface>> {
-    type Typefaces = HashMap<(Origin, ID, u16), Arc<Typeface>>;
-    static TYPEFACES: LazyLock<Mutex<Typefaces>> = LazyLock::new(Default::default);
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     let variable = db.with_face_data(id, has_weight_axis).unwrap_or(false);
     let key = (origin, id, if variable { weight } else { 0 });
@@ -206,8 +244,6 @@ fn covers(data: &[u8], index: u32, ch: char) -> bool {
 /// The system font that draws `ch` in `face`, by the fallback rule, with
 /// emoji presentation if `emoji`. Remembered per character.
 pub(crate) fn fallback(ch: char, face: Face, emoji: bool) -> Option<Arc<Typeface>> {
-    type Chosen = HashMap<(char, Face, bool), Option<Arc<Typeface>>>;
-    static CHOSEN: LazyLock<Mutex<Chosen>> = LazyLock::new(Default::default);
     if let Some(chosen) = CHOSEN.lock().unwrap().get(&(ch, face, emoji)) {
         return chosen.clone();
     }
@@ -216,7 +252,8 @@ pub(crate) fn fallback(ch: char, face: Face, emoji: bool) -> Option<Arc<Typeface
     let found = order.iter().map(|&i| &system.candidates[i]).find(|candidate| {
         system.db.with_face_data(candidate.id, |data, index| covers(data, index, ch)).unwrap_or(false)
     });
-    let chosen = found.and_then(|candidate| typeface(Origin::System, &system.db, candidate.id, weight(face)));
+    let origin = Origin::System(system.generation);
+    let chosen = found.and_then(|candidate| typeface(origin, &system.db, candidate.id, weight(face)));
     CHOSEN.lock().unwrap().insert((ch, face, emoji), chosen.clone());
     chosen
 }
@@ -252,7 +289,9 @@ impl System {
         }
         let languages = cjk_languages();
         let candidates = db.faces().filter_map(|face| Candidate::new(&db, face, &languages)).collect();
-        System { db, candidates, orders: Default::default() }
+        static GENERATION: AtomicU64 = AtomicU64::new(0);
+        let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        System { generation, db, candidates, orders: Default::default() }
     }
 
     /// The candidates in fallback order for characters of `face`, with
