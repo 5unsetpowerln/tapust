@@ -3685,6 +3685,53 @@ mod tests {
             }
         }
 
+        /// An open profile list shows the profiles found again, keeping the
+        /// selected one, and the one chosen is the one it shows.
+        #[test]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+        fn an_open_profile_list_shows_the_profiles_found_again() {
+            headless::run("window::tests::sway::profiles_found_in_sway");
+        }
+
+        #[test]
+        #[ignore = "run in a headless sway by an_open_profile_list_shows_the_profiles_found_again"]
+        fn profiles_found_in_sway() {
+            let mut tapust = Tapust::start(COMMAND, None);
+            let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory")).join("tapust/config");
+            let first = std::fs::read_to_string(&config).expect("the configuration");
+            let profile = |name: &str| format!("profile = {name} = exec sleep 60\n");
+            std::fs::write(&config, format!("{first}{}{}", profile("One"), profile("Two"))).expect("the configuration");
+            tapust.app().reload_config();
+            let win = first_window(&tapust);
+            win.command(Command::NewWindow { cwd_of_active: false, at: NewAt::AfterLast });
+            let open = || matches!(&*win.modal.borrow(), Some(Modal::List(List { kind: ListKind::Profiles(_), .. })));
+            tapust.wait_until("the profile list", open);
+            let titles = |win: &Window| match &*win.modal.borrow() {
+                Some(Modal::List(list)) => {
+                    let selected = list.entries[list.shown[list.selected]].title.clone();
+                    (list.shown.iter().map(|&i| list.entries[i].title.clone()).collect::<Vec<_>>(), selected)
+                }
+                _ => panic!("no list"),
+            };
+            if let Some(Modal::List(list)) = &mut *win.modal.borrow_mut() {
+                list.selected = 1;
+            }
+            assert_eq!(titles(&win), (vec!["One".to_owned(), "Two".to_owned()], "Two".to_owned()));
+            // A profile appears before the others, as a newly installed program's would.
+            std::fs::write(&config, format!("{first}{}{}{}", profile("Zero"), profile("One"), profile("Two"))).expect("the configuration");
+            tapust.app().reload_config();
+            win.profiles_found();
+            assert_eq!(titles(&win), (vec!["Zero".to_owned(), "One".to_owned(), "Two".to_owned()], "Two".to_owned()));
+            let index = match &*win.modal.borrow() {
+                Some(Modal::List(list)) => list.shown[list.selected],
+                _ => panic!("no list"),
+            };
+            win.list_chosen(index);
+            let pane = win.state.borrow().session.active_pane();
+            let started = win.state.borrow().panes.get(&pane).and_then(|p| p.profile.as_ref().map(|p| p.name.clone()));
+            assert_eq!(started.as_deref(), Some("Two"));
+        }
+
         /// With tab-bar-position = bottom, the panes start at the top,
         /// the tab bar is under them, and a click on its first tab selects it.
         #[test]
