@@ -214,6 +214,16 @@ enum ListKind {
     Profiles(PaneId),
 }
 
+/// What a list shows: its entries, the one selected first, the one in
+/// bold (the default profile), and the profiles its entries start, by
+/// index.
+struct Choices {
+    entries: Vec<palette::Entry>,
+    selected: usize,
+    bold: Option<usize>,
+    profiles: Vec<Profile>,
+}
+
 struct List {
     kind: ListKind,
     entries: Vec<palette::Entry>,
@@ -870,26 +880,29 @@ impl Window {
     /// it. Its entries run on `pane`, where it was opened.
     fn open_palette(self: &Rc<Self>, pane: PaneId) {
         let kind = ListKind::Palette(pane);
-        let Some((entries, selected, profiles)) = self.list_entries(&kind) else { return };
-        self.show_list(kind, entries, selected, profiles);
+        let Some(choices) = self.choices(&kind) else { return };
+        self.show_list(kind, choices);
         crate::profiles::refresh(&self.app.config(), crate::app::profiles_found);
     }
 
-    /// The entries of a list of `kind` that profiles are part of, the
-    /// entry selected first, and the profiles they start (by their index):
-    /// the profile list's, or the command palette's commands, profiles and
+    /// What a list of `kind` that profiles are part of shows: the profile
+    /// list's profiles, those chosen most and lately first, with the
+    /// default in bold; or the command palette's commands, profiles and
     /// terminals.
-    fn list_entries(&self, kind: &ListKind) -> Option<(Vec<palette::Entry>, usize, Vec<Profile>)> {
+    fn choices(&self, kind: &ListKind) -> Option<Choices> {
         let config = self.app.config();
         let (profiles, default) = crate::profiles::profiles(&config);
         match kind {
-            ListKind::Profiles(_) => Some((palette::profile_choices(&profiles), default, profiles)),
+            ListKind::Profiles(_) => {
+                let (profiles, default, selected) = crate::profiles::by_use(profiles, default);
+                Some(Choices { entries: palette::profile_choices(&profiles), selected, bold: Some(default), profiles })
+            }
             ListKind::Palette(_) => {
                 let mut entries = palette::commands(&config, self.app.prefix());
                 entries.extend(palette::profile_commands(&profiles));
                 entries.extend(self.app.focus_entries());
                 entries.sort_by(palette::compare);
-                Some((entries, 0, profiles))
+                Some(Choices { entries, selected: 0, bold: None, profiles })
             }
             ListKind::TabOverview => None,
         }
@@ -901,15 +914,13 @@ impl Window {
     pub fn profiles_found(self: &Rc<Self>) {
         let mut modal = self.modal.borrow_mut();
         let Some(Modal::List(list)) = modal.as_mut() else { return };
-        let Some((entries, default, profiles)) = self.list_entries(&list.kind) else { return };
+        let Some(choices) = self.choices(&list.kind) else { return };
         let selected = list.shown.get(list.selected).map(|&i| list.entries[i].title.clone());
-        list.entries = entries;
-        list.profiles = profiles;
+        list.entries = choices.entries;
+        list.profiles = choices.profiles;
+        list.bold = choices.bold;
         list.shown = palette::filter(&list.entries, list.query.text());
-        if list.bold.is_some() {
-            list.bold = Some(default);
-        }
-        let first = list.bold.and_then(|bold| list.shown.iter().position(|&i| i == bold)).unwrap_or(0);
+        let first = list.shown.iter().position(|&i| i == choices.selected).unwrap_or(0);
         let kept = selected.and_then(|title| list.shown.iter().position(|&i| list.entries[i].title == title));
         list.selected = kept.unwrap_or(first);
         drop(modal);
@@ -943,16 +954,17 @@ impl Window {
             run: Run::Action(Action::NewTab),
             order: u64::MAX,
         });
-        self.show_list(ListKind::TabOverview, entries, selected, Vec::new());
+        self.show_list(ListKind::TabOverview, Choices { entries, selected, bold: None, profiles: Vec::new() });
     }
 
-    /// The profile list for `pane`, which starts the one chosen; the
-    /// default is selected and in bold. It opens with the profiles last
-    /// found and shows those found again as soon as they are.
+    /// The profile list for `pane`, which starts the one chosen: those
+    /// chosen most and lately first and selected, the default in bold. It
+    /// opens with the profiles last found and shows those found again as
+    /// soon as they are.
     fn choose_profile(self: &Rc<Self>, pane: PaneId) {
         let kind = ListKind::Profiles(pane);
-        let Some((entries, default, profiles)) = self.list_entries(&kind) else { return };
-        self.show_list(kind, entries, default, profiles);
+        let Some(choices) = self.choices(&kind) else { return };
+        self.show_list(kind, choices);
         crate::profiles::refresh(&self.app.config(), crate::app::profiles_found);
     }
 
@@ -971,11 +983,10 @@ impl Window {
         self.queue_reconcile();
     }
 
-    /// Shows a list of `entries`, `selected` first; the entries that start a
-    /// profile start the one of `profiles` they name.
-    fn show_list(self: &Rc<Self>, kind: ListKind, entries: Vec<palette::Entry>, selected: usize, profiles: Vec<Profile>) {
+    /// Shows a list of `choices`.
+    fn show_list(self: &Rc<Self>, kind: ListKind, choices: Choices) {
+        let Choices { entries, selected, bold, profiles } = choices;
         let shown = palette::filter(&entries, "");
-        let bold = matches!(kind, ListKind::Profiles(_)).then_some(selected);
         let list = List { kind, entries, profiles, query: LineEdit::default(), shown, selected, scroll: 0, fit: 1, bold };
         self.show_modal(Modal::List(list));
     }
@@ -2587,6 +2598,10 @@ impl Window {
             Run::Profile { profile, .. } | Run::ChooseProfile(profile) => list.profiles.get(profile).cloned(),
             _ => None,
         };
+        // The profile list puts the profiles chosen most and lately first.
+        if let Some(profile) = &profile {
+            crate::profiles::chosen(&profile.name);
+        }
         let pane = match list.kind {
             ListKind::Palette(pane) | ListKind::Profiles(pane) => Some(pane),
             ListKind::TabOverview => None,

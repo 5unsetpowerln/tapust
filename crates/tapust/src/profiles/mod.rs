@@ -4,6 +4,9 @@
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod terminal;
+mod usage;
+
+pub use usage::chosen;
 
 use std::path::PathBuf;
 
@@ -67,6 +70,27 @@ pub fn profiles(config: &Config) -> (Vec<Profile>, usize) {
     };
     let named = config.default_profile.as_deref().and_then(|name| profiles.iter().position(|p| p.name == name));
     (profiles, named.unwrap_or(preferred))
+}
+
+/// The profiles in the order the profile list shows them, those chosen
+/// most and lately first (usage.rs), the others in their order; with the
+/// default's place in that order, and the one selected first: the first
+/// when it was ever chosen, else the default.
+pub fn by_use(profiles: Vec<Profile>, default: usize) -> (Vec<Profile>, usize, usize) {
+    let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+    let (order, default, selected) = order_by(&usage::scores(&names), default);
+    let mut profiles: Vec<Option<Profile>> = profiles.into_iter().map(Some).collect();
+    (order.iter().filter_map(|&i| profiles[i].take()).collect(), default, selected)
+}
+
+/// The order of profiles of `scores`, the highest first and ties in their
+/// order, `default`'s place in it, and the place selected first.
+fn order_by(scores: &[f64], default: usize) -> (Vec<usize>, usize, usize) {
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    let default = order.iter().position(|&i| i == default).unwrap_or(0);
+    let selected = if order.first().is_some_and(|&i| scores[i] > 0.0) { 0 } else { default };
+    (order, default, selected)
 }
 
 /// What a new pane starts with.
