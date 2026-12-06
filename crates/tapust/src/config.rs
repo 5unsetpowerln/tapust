@@ -1245,6 +1245,9 @@ mod tests {
     fn an_empty_file_is_the_default() {
         assert_eq!(ok(""), Config::default());
         assert_eq!(ok("\n# only a comment\n\n"), Config::default());
+        for (extension, text) in [("yaml", ""), ("yml", "# only a comment\n"), ("json", "{}"), ("jsonc", "// none\n{}")] {
+            assert_eq!(parse_as(extension, text.as_bytes()), (Config::default(), vec![]), "{extension}");
+        }
         let c = Config::default();
         assert_eq!((c.font_family(), c.font_size), ("JetBrains Mono", 12.0));
         assert_eq!((c.scheme.background, c.scheme.foreground), (rgb(0x282c34), rgb(0xffffff)));
@@ -1253,8 +1256,172 @@ mod tests {
         assert_eq!(c.term_palette().cursor, None);
     }
 
+    const EVERY_SETTING_TOML: &str = r#"
+theme = "Tomorrow Night"
+keybind = ["ctrl+shift+t=new_window"]
+
+[font]
+family = "Fira Code"
+size = 13
+
+[cursor]
+style = "bar"
+blink = false
+
+[window]
+theme = "dark"
+decoration = "client"
+subtitle = "working-directory"
+width = 100
+height = 30
+background-opacity = 0.95
+background-opacity-cells = true
+padding-x = [2, 4]
+padding-y = 3
+padding-balance = "equal"
+padding-color = "extend"
+confirm-close = "always"
+
+[tab-bar]
+show = "always"
+position = "bottom"
+new-tab-position = "end"
+
+[terminal]
+command = "fish"
+working-directory = "home"
+copy-on-select = "clipboard"
+scrollback-lines = 5000
+
+[split]
+unfocused-opacity = 0.5
+resize-step = 40
+resize-transition = "150ms"
+inherit-profile = true
+
+[tmux]
+prefix = "C-a"
+mode-keys = "vi"
+copy-action = "copy-selection"
+
+[profiles]
+default = "Ubuntu"
+list = [
+  { name = "Ubuntu", command = "wsl.exe -d Ubuntu" },
+  { name = "PowerShell", command = "direct:pwsh -NoLogo" },
+]
+"#;
+
+    const EVERY_SETTING_YAML: &str = r#"
+theme: Tomorrow Night
+keybind: ["ctrl+shift+t=new_window"]
+font: {family: Fira Code, size: 13}
+cursor: {style: bar, blink: false}
+window:
+  theme: dark
+  decoration: client
+  subtitle: working-directory
+  width: 100
+  height: 30
+  background-opacity: 0.95
+  background-opacity-cells: true
+  padding-x: [2, 4]
+  padding-y: 3
+  padding-balance: equal
+  padding-color: extend
+  confirm-close: always
+tab-bar: {show: always, position: bottom, new-tab-position: end}
+terminal:
+  command: fish
+  working-directory: home
+  copy-on-select: clipboard
+  scrollback-lines: 5000
+split: {unfocused-opacity: 0.5, resize-step: 40, resize-transition: 150ms, inherit-profile: true}
+tmux: {prefix: C-a, mode-keys: vi, copy-action: copy-selection}
+profiles:
+  default: Ubuntu
+  list:
+    - name: Ubuntu
+      command: wsl.exe -d Ubuntu
+    - name: PowerShell
+      command: "direct:pwsh -NoLogo"
+"#;
+
+    const EVERY_SETTING_JSON: &str = r#"{
+"theme": "Tomorrow Night", "keybind": ["ctrl+shift+t=new_window"],
+"font": {"family": "Fira Code", "size": 13}, "cursor": {"style": "bar", "blink": false},
+"window": {"theme": "dark", "decoration": "client", "subtitle": "working-directory", "width": 100, "height": 30,
+  "background-opacity": 0.95, "background-opacity-cells": true, "padding-x": [2, 4], "padding-y": 3,
+  "padding-balance": "equal", "padding-color": "extend", "confirm-close": "always"},
+"tab-bar": {"show": "always", "position": "bottom", "new-tab-position": "end"},
+"terminal": {"command": "fish", "working-directory": "home", "copy-on-select": "clipboard", "scrollback-lines": 5000},
+"split": {"unfocused-opacity": 0.5, "resize-step": 40, "resize-transition": "150ms", "inherit-profile": true},
+"tmux": {"prefix": "C-a", "mode-keys": "vi", "copy-action": "copy-selection"},
+"profiles": {"default": "Ubuntu", "list": [{"name": "Ubuntu", "command": "wsl.exe -d Ubuntu"},
+  {"name": "PowerShell", "command": "direct:pwsh -NoLogo"}]}
+}"#;
+
+    // Every setting of every table sets the option it names, in each
+    // format alike.
+    #[test]
+    fn the_four_formats_set_every_option_alike() {
+        let mut expected = Config {
+            font_family: Some("Fira Code".to_owned()),
+            font_size: 13.0,
+            cursor_style: CursorShape::Bar,
+            cursor_style_blink: Some(false),
+            theme: Some(Theme { light: "Tomorrow Night".to_owned(), dark: "Tomorrow Night".to_owned() }),
+            window_theme: WindowTheme::Dark,
+            window_decoration: Decoration::Client,
+            window_subtitle: Subtitle::WorkingDirectory,
+            window_width: 100,
+            window_height: 30,
+            background_opacity: 0.95,
+            background_opacity_cells: true,
+            window_padding_x: (2, 4),
+            window_padding_y: (3, 3),
+            window_padding_balance: PaddingBalance::Equal,
+            window_padding_color: PaddingColor::Extend,
+            confirm_close_surface: ConfirmClose::Always,
+            window_show_tab_bar: ShowTabBar::Always,
+            tab_bar_position: TabBarPosition::Bottom,
+            window_new_tab_position: NewTabPosition::End,
+            command: Some(Command::Shell("fish".to_owned())),
+            working_directory: WorkingDirectory::Home,
+            copy_on_select: CopyOnSelect::Clipboard,
+            scrollback_lines: 5000,
+            unfocused_split_opacity: 0.5,
+            split_resize_step: Some(40.0),
+            split_resize_transition: Duration::from_millis(150),
+            split_inherit_profile: true,
+            tmux_prefix: mux::parse_key("C-a").unwrap(),
+            tmux_mode_keys: Some(ModeKeys::Vi),
+            tmux_copy_action: CopyAction::CopySelection,
+            default_profile: Some("Ubuntu".to_owned()),
+            profiles: vec![
+                Profile { name: "Ubuntu".to_owned(), command: Command::Shell("wsl.exe -d Ubuntu".to_owned()) },
+                Profile { name: "PowerShell".to_owned(), command: Command::Direct(vec!["pwsh".into(), "-NoLogo".into()]) },
+            ],
+            ..Config::default()
+        };
+        expected.keybind.parse("ctrl+shift+t=new_window").unwrap();
+        let jsonc = format!("// every setting\n{},\n", EVERY_SETTING_JSON.trim_end_matches('}').trim_end()) + "}";
+        for (extension, text) in [
+            ("toml", EVERY_SETTING_TOML),
+            ("yaml", EVERY_SETTING_YAML),
+            ("yml", EVERY_SETTING_YAML),
+            ("json", EVERY_SETTING_JSON),
+            ("jsonc", jsonc.as_str()),
+        ] {
+            let (config, diagnostics) = parse_as(extension, text.as_bytes());
+            assert!(diagnostics.is_empty(), "{extension}: {diagnostics:?}");
+            assert_eq!(config, expected, "{extension}");
+        }
+    }
+
     // A setting that cannot be applied names itself as the file does and
-    // leaves its option; the others still apply.
+    // leaves its option; the others still apply, and the errors come in
+    // the file's order.
     #[test]
     fn errors_name_their_setting_and_the_rest_applies() {
         let (c, d) = parse(concat!(
@@ -1280,6 +1447,40 @@ mod tests {
             ]
         );
         assert_eq!(c.split_resize_step, Some(12.0));
+        for (extension, text) in [
+            ("yaml", "foo: 1\ncursor: {style: beam}\nbar: 2\n"),
+            ("json", r#"{"foo": 1, "cursor": {"style": "beam"}, "bar": 2}"#),
+        ] {
+            let d = parse_as(extension, text.as_bytes()).1;
+            let paths: Vec<&str> = d.iter().map(|d| d.split(": ").nth(1).unwrap()).collect();
+            assert_eq!(paths, ["foo", "cursor.style", "bar"], "{extension}");
+        }
+    }
+
+    // A file that does not read says where, when its reader knows.
+    #[test]
+    fn syntax_errors_name_their_line_and_column() {
+        let at = |extension: &str, text: &str| {
+            let d = parse_as(extension, text.as_bytes()).1;
+            assert_eq!(d.len(), 1, "{d:?}");
+            d[0].split(' ').next().unwrap().to_owned()
+        };
+        assert_eq!(at("toml", "[font]\nsize = = 3\n"), "/c/config.toml:2:8:");
+        assert_eq!(at("json", "{\"font\": {\"size\": }}"), "/c/config.json:1:19:");
+        assert!(at("yaml", "font:\n  size: [13\n").starts_with("/c/config.yaml:"));
+        assert_eq!(parse_as("toml", b"[font]\n\xff").1, ["/c/config.toml:2:1: it is not UTF-8"]);
+        assert_eq!(parse_as("toml", b"13").1.len(), 1);
+        assert_eq!(parse_as("json", b"13").1, ["/c/config.json: the file must be a table of settings"]);
+    }
+
+    // JSON's and YAML's null set an option back to its default.
+    #[test]
+    fn null_resets_the_option() {
+        let text = br#"{"font": {"size": null, "family": null}, "cursor": {"style": null, "blink": null},
+            "keybind": null, "theme": null, "profiles": {"list": null, "default": null}}"#;
+        let (c, d) = parse_as("json", text);
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(c, Config::default());
     }
 
     #[test]
@@ -1536,6 +1737,25 @@ list = [{ name = "a" }, { name = "b", command = "" }, { name = "c", command = "x
                 format!("{dir}/sub/b.json: bogus: unknown field"),
                 format!("config-file {dir}/config.toml: cycle detected"),
             ]
+        );
+    }
+
+    // tapust reads the one configuration file there is; two of them, or
+    // only ghostty's `config` of old, are errors.
+    #[test]
+    fn the_configuration_file_is_the_one_there_is() {
+        let dir = test_dir("test-config-find");
+        assert_eq!(find(&dir), Ok(None));
+        write(&dir, "config", "font-size = 13\n");
+        let old = find(&dir).unwrap_err();
+        assert!(old.starts_with(&format!("{}/config is no longer read", dir.display())), "{old}");
+        write(&dir, "config.jsonc", "{}");
+        assert_eq!(find(&dir), Ok(Some(dir.join("config.jsonc"))));
+        write(&dir, "config.yml", "");
+        let d = dir.display();
+        assert_eq!(
+            find(&dir),
+            Err(format!("only one configuration file is read, and there are {d}/config.yml and {d}/config.jsonc"))
         );
     }
 
