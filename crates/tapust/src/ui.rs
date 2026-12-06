@@ -303,10 +303,10 @@ pub fn tab_slots(cols: u16, tabs: usize) -> usize {
 }
 
 /// The tab bar: one row of tabs from the `first`, sharing the window's
-/// whole width, each with its title and a close button; the selected one
-/// in the terminal's background with an accent line, as kitty's tabs, on
-/// the edge next to the terminal (the top for a bar at the `bottom`).
-/// Returns each shown tab's index and x range.
+/// whole width, each with its title and a close button, a line between
+/// two; the selected one in the terminal's background with an accent line,
+/// as kitty's tabs, on the edge next to the terminal (the top for a bar at
+/// the `bottom`). Returns each shown tab's index and x range.
 pub fn tab_bar(
     c: &mut Canvas,
     y: i32,
@@ -319,35 +319,33 @@ pub fn tab_bar(
     let (cw, ch) = c.cell;
     let cols = (bar_width / cw).max(1) as u16;
     c.hit((0, y, bar_width, ch), Hit::TabBar);
-    // The grid's background is the bar's, also past its last whole cell:
-    // rectangles go over the text.
-    let grid = c.grid(0, y, cols, 1, 0, colors.bar);
-    c.frame.grids[grid].pane.2 = bar_width;
     let shown = tab_slots(cols, tabs.len());
-    // The tabs split the cells; the last also takes the pixels past them.
-    let edge = |slot: usize| (usize::from(cols) * slot / shown) as u16;
+    // The tabs share the bar's pixels as splits share a pane's (window.rs's
+    // place): the line between two tabs is where a split's divider at the
+    // same share is, the middle of two tabs on the middle of two panes.
+    let edge = |slot: usize| match slot {
+        _ if slot >= shown => bar_width as i32,
+        _ => (f64::from(bar_width.saturating_sub(1)) * slot as f64 / shown as f64).round() as i32,
+    };
     let mut ranges = Vec::new();
     for (slot, (i, tab)) in tabs.iter().enumerate().skip(first).take(shown).enumerate() {
-        let start = edge(slot);
-        let w = edge(slot + 1) - start;
-        let x0 = i32::from(start) * cw as i32;
-        let end = i32::from(start + w) * cw as i32;
-        let x1 = if slot + 1 == shown { bar_width as i32 } else { end };
+        let (x0, x1) = (edge(slot), edge(slot + 1));
         let px = (x1 - x0) as u32;
+        // Each tab is a grid of its whole cells, its background over all its
+        // pixels: rectangles go over the text.
+        let w = (px / cw).max(1) as u16;
         let bg = if tab.active { colors.tab_bg } else { colors.bar };
-        c.fill(grid, start, 0, w, bg);
-        if tab.active && x1 > end {
-            c.rect(end, y, (x1 - end) as u32, ch, colors.tab_bg);
-        }
+        let grid = c.grid(x0, y, w, 1, 0, bg);
+        c.frame.grids[grid].pane = (x0, y, px, ch);
         let fg = match (tab.active, tab.attention) {
             (_, true) => colors.tab_attention,
             (true, false) => colors.tab_fg,
             (false, false) => colors.tab_dim,
         };
         let title = truncate(&tab.title, usize::from(w.saturating_sub(4)));
-        let left = start + (w.saturating_sub(3).saturating_sub(width(&title) as u16)) / 2;
-        c.text(grid, left.max(start + 1), 0, &title, fg, tab.active);
-        c.text(grid, start + w - 2, 0, "\u{d7}", colors.dim, false);
+        let left = (w.saturating_sub(3).saturating_sub(width(&title) as u16)) / 2;
+        c.text(grid, left.max(1), 0, &title, fg, tab.active);
+        c.text(grid, w.saturating_sub(2), 0, "\u{d7}", colors.dim, false);
         if tab.active {
             let line = if bottom { y } else { y + ch as i32 - 2 };
             c.rect(x0, line, px, 2, colors.tab_indicator);
