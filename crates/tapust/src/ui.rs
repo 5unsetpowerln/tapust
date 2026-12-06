@@ -33,6 +33,8 @@ pub struct Colors {
     pub tab_indicator: Color,
     /// The title of a tab that rang its bell.
     pub tab_attention: Color,
+    /// The line between two tabs.
+    pub tab_separator: Color,
     /// A box's background.
     pub panel: Color,
     /// A selected row or a focused button.
@@ -67,6 +69,7 @@ impl Colors {
         let divider = or(s.split_divider, mix(base_bg, base_fg, 0.30));
         let accent = or(ui.accent, rgb(s.palette[4]));
         let danger = or(ui.error, rgb(s.palette[1]));
+        let border = or(ui.border, divider);
         Colors {
             bg,
             fg,
@@ -77,9 +80,10 @@ impl Colors {
             tab_dim: or(tab.inactive_foreground, dim),
             tab_indicator: or(tab.indicator, accent),
             tab_attention: or(tab.attention, danger),
+            tab_separator: or(tab.separator, border),
             panel,
             selected: or(ui.selection, mix(panel, base_fg, 0.18)),
-            border: or(ui.border, divider),
+            border,
             divider,
             accent,
             danger,
@@ -351,7 +355,7 @@ pub fn tab_bar(
             c.rect(x0, line, px, 2, colors.tab_indicator);
         }
         if slot > 0 {
-            c.rect(x0, y + 3, 1, ch.saturating_sub(6), colors.border);
+            c.rect(x0, y + 3, 1, ch.saturating_sub(6), colors.tab_separator);
         }
         c.hit((x0, y, px, ch), Hit::Tab(i));
         let close = x0 + (i32::from(w) - 3) * cw as i32;

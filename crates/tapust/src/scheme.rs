@@ -111,6 +111,9 @@ pub struct TabBar {
     /// The title of a tab that rang its bell.
     #[serde(deserialize_with = "some_rgb")]
     pub attention: Option<Rgb>,
+    /// The line between two tabs.
+    #[serde(deserialize_with = "some_rgb")]
+    pub separator: Option<Rgb>,
 }
 
 /// The interface's colors (dialogs, menus, lists, the search box, toasts,
