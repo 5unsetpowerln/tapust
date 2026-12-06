@@ -728,6 +728,17 @@ mod tests {
         assert_eq!(wsl_distributions(keys), ["Ubuntu", "Debian"]);
     }
 
+    // The list puts the profiles of the highest scores first, the others in
+    // their order, and selects the first only when it was ever chosen.
+    #[test]
+    fn the_list_orders_profiles_by_their_use() {
+        // The default (1) moves to where its score puts it.
+        assert_eq!(order_by(&[0.0, 0.5, 3.0, 0.0], 1), (vec![2, 1, 0, 3], 1, 0));
+        // Nothing chosen yet: the order stays, and the default is selected.
+        assert_eq!(order_by(&[0.0, 0.0, 0.0], 2), (vec![0, 1, 2], 2, 2));
+        assert_eq!(order_by(&[], 0), (vec![], 0, 0));
+    }
+
     #[test]
     fn configured_profiles_keep_their_order_and_the_named_default() {
         let config = |text: &str| {

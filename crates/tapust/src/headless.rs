@@ -68,6 +68,8 @@ pub fn run(name: &str) {
         .env("XDG_RUNTIME_DIR", dir)
         .env("WAYLAND_DISPLAY", "wayland-1")
         .env("XDG_CONFIG_HOME", dir.join("config"))
+        // The profiles' uses are written in the test's directory, not the user's.
+        .env("XDG_STATE_HOME", dir.join("state"))
         .env_remove("DISPLAY")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .status()

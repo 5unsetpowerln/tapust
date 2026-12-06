@@ -116,3 +116,41 @@ fn path() -> Option<PathBuf> {
     Some(dir.join("tapust").join("profile-uses"))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: f64 = 24.0 * 3600.0;
+
+    // A profile chosen often stays above one chosen once, also when the
+    // other was chosen last; one no longer chosen sinks below one chosen
+    // now and then lately.
+    #[test]
+    fn profiles_chosen_often_and_lately_score_highest() {
+        let mut uses = Uses::default();
+        for day in 0..10 {
+            uses.choose("Ubuntu", f64::from(day) * DAY);
+        }
+        uses.choose("cmd", 10.0 * DAY);
+        assert!(uses.score("Ubuntu", 10.0 * DAY) > uses.score("cmd", 10.0 * DAY));
+        assert_eq!(uses.score("never", 10.0 * DAY), 0.0);
+        // A month later, two recent choices outweigh many old ones.
+        uses.choose("cmd", 40.0 * DAY);
+        uses.choose("cmd", 41.0 * DAY);
+        assert!(uses.score("cmd", 41.0 * DAY) > uses.score("Ubuntu", 41.0 * DAY));
+        // A score halves in a half-life.
+        let half = uses.score("cmd", 41.0 * DAY + HALF_LIFE) / uses.score("cmd", 41.0 * DAY);
+        assert!((half - 0.5).abs() < 1e-9, "{half}");
+    }
+
+    // The file keeps every use, with names that have blanks and tabs.
+    #[test]
+    fn uses_survive_the_file() {
+        let mut uses = Uses::default();
+        uses.choose("Windows PowerShell", 100.0);
+        uses.choose("a\tb", 200.0);
+        uses.choose("Windows PowerShell", 300.0);
+        assert_eq!(Uses::parse(&uses.text()), uses);
+        assert_eq!(Uses::parse("bad line\n1\t2\tok\n"), Uses([("ok".to_owned(), Use { score: 1.0, at: 2.0 })].into()));
+    }
+}
