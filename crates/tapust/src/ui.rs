@@ -858,10 +858,34 @@ mod tests {
         assert_eq!(ranges, [(0, (0, 200)), (1, (200, 400))]);
         assert_eq!(c.hit_at(50.0, 5.0), Some(Hit::Tab(0)));
         assert_eq!(c.hit_at(385.0, 5.0), Some(Hit::TabClose(1)));
-        let row = c.frame.grids[0].row(0);
-        let text: String = row.iter().filter(|cell| cell.ch != 0).map(|cell| char::from_u32(cell.ch).unwrap()).collect();
-        assert!(text.contains("one") && text.contains("two"), "{text}");
+        // Each tab is a grid of its own, over all its pixels.
+        let text = |grid: &Grid| -> String {
+            grid.row(0).iter().filter(|cell| cell.ch != 0).map(|cell| char::from_u32(cell.ch).unwrap()).collect()
+        };
+        assert!(text(&c.frame.grids[0]).contains("one") && text(&c.frame.grids[1]).contains("two"));
+        assert_eq!((c.frame.grids[0].pane, c.frame.grids[1].pane), ((0, 0, 200, 20), (200, 0, 200, 20)));
+        assert_eq!(c.frame.grids[1].bg, colors.tab_bg);
         assert!(c.frame.rects.iter().any(|r| r.color == colors.tab_indicator && r.x == 200));
+    }
+
+    // The line between two tabs is where a split's divider is: at the
+    // middle pixel of the bar's width less the divider's, rounded, as
+    // window.rs's place puts the divider of two halves; in the theme's color.
+    #[test]
+    fn the_line_between_two_tabs_is_where_a_splits_divider_is() {
+        let mut config = Config::default();
+        config.scheme.tab_bar.separator = Some(Rgb { r: 1, g: 2, b: 3 });
+        let colors = Colors::new(&config);
+        assert_eq!(colors.tab_separator, [1, 2, 3, 255]);
+        let tab = |active| TabLabel { title: "t".into(), active, attention: false };
+        for (width, middle) in [(1279, 639), (1280, 640), (1281, 640), (1283, 641)] {
+            let mut c = Canvas::new((9, 20));
+            tab_bar(&mut c, 0, width, false, &[tab(true), tab(false)], 0, &colors);
+            let lines: Vec<i32> = c.frame.rects.iter().filter(|r| r.color == colors.tab_separator).map(|r| r.x).collect();
+            assert_eq!(lines, [middle], "{width} pixels wide");
+            // place's divider of a split at 0.5 across `width` pixels.
+            assert_eq!((f64::from(width - 1) * 0.5).round() as i32, middle);
+        }
     }
 
     // A bar at the bottom is where it is put, with the selected tab's line
@@ -879,8 +903,7 @@ mod tests {
     }
 
     // As GTK's tab bar with expanded tabs, the tabs take the whole bar
-    // however few they are: a split that leaves cells over spreads them, and
-    // the last tab reaches past the last whole cell.
+    // however few they are, to its last pixel, whatever the cells.
     #[test]
     fn tabs_fill_the_bar_to_its_last_pixel() {
         let colors = Colors::new(&Config::default());
@@ -889,10 +912,10 @@ mod tests {
         assert_eq!(tab_bar(&mut c, 0, 2005, false, &[tab(true)], 0, &colors), [(0, (0, 2005))]);
         let mut c = Canvas::new((10, 20));
         let ranges = tab_bar(&mut c, 0, 405, false, &[tab(false), tab(false), tab(true)], 0, &colors);
-        assert_eq!(ranges, [(0, (0, 130)), (1, (130, 260)), (2, (260, 405))]);
+        assert_eq!(ranges, [(0, (0, 135)), (1, (135, 269)), (2, (269, 405))]);
         assert_eq!(c.hit_at(404.0, 5.0), Some(Hit::TabClose(2)));
-        assert!(c.frame.rects.iter().any(|r| r.color == colors.tab_indicator && (r.x, r.w) == (260, 145)));
-        assert!(c.frame.rects.iter().any(|r| r.color == colors.tab_bg && (r.x, r.w) == (400, 5)));
+        assert!(c.frame.rects.iter().any(|r| r.color == colors.tab_indicator && (r.x, r.w) == (269, 136)));
+        assert_eq!(c.frame.grids[2].pane, (269, 0, 136, 20));
     }
 
     #[test]
@@ -907,8 +930,8 @@ mod tests {
             (0..10).map(|i| TabLabel { title: format!("t{i}"), active: i == 7, attention: false }).collect();
         let ranges = tab_bar(&mut c, 0, 400, false, &tabs, 4, &colors);
         assert_eq!(ranges.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [4, 5, 6, 7, 8, 9]);
-        assert_eq!(ranges[0].1, (0, 60));
-        assert_eq!(c.hit_at(65.0, 5.0), Some(Hit::Tab(5)));
+        assert_eq!(ranges[0].1, (0, 67));
+        assert_eq!(c.hit_at(70.0, 5.0), Some(Hit::Tab(5)));
     }
 
     /// The interface's text reaches the screen through the renderer.

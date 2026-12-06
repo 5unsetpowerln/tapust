@@ -438,6 +438,7 @@ selected-background = "cell-background"
 
 [tab-bar]
 indicator = "#00ff00"
+separator = "#123456"
 
 [ui]
 panel = "#333333"
@@ -454,18 +455,19 @@ search:
   selected-background: cell-background
 tab-bar:
   indicator: "#00ff00"
+  separator: "#123456"
 ui:
   panel: "#333333"
 "##;
         let json = r##"{"background": "#102030", "foreground": "white", "cursor": "cell-foreground",
             "split-divider": "#abc", "palette": {"1": "#ff0000", "255": "#010203"},
-            "search": {"selected-background": "cell-background"}, "tab-bar": {"indicator": "#00ff00"},
+            "search": {"selected-background": "cell-background"}, "tab-bar": {"indicator": "#00ff00", "separator": "#123456"},
             "ui": {"panel": "#333333", "accent": null}}"##;
         let jsonc = r##"{
             // The base.
             "background": "#102030", "foreground": "white", "cursor": "cell-foreground",
             "split-divider": "#abc", /* the palette */ "palette": {"1": "#ff0000", "255": "#010203",},
-            "search": {"selected-background": "cell-background"}, "tab-bar": {"indicator": "#00ff00"},
+            "search": {"selected-background": "cell-background"}, "tab-bar": {"indicator": "#00ff00", "separator": "#123456"},
             "ui": {"panel": "#333333"},
         }"##;
         let scheme = parse("toml", toml.as_bytes()).unwrap();
@@ -478,7 +480,7 @@ ui:
             cursor: Some(TerminalColor::CellForeground),
             split_divider: Some(rgb(0xaabbcc)),
             search: Search { selected_background: TerminalColor::CellBackground, ..Search::default() },
-            tab_bar: TabBar { indicator: Some(rgb(0x00ff00)), ..TabBar::default() },
+            tab_bar: TabBar { indicator: Some(rgb(0x00ff00)), separator: Some(rgb(0x123456)), ..TabBar::default() },
             ui: Ui { panel: Some(rgb(0x333333)), ..Ui::default() },
             ..Scheme::default()
         };
