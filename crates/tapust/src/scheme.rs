@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::OnceLock;
 
-use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 use term::Rgb;
 
@@ -155,6 +155,13 @@ pub struct Failure {
 
 /// A theme file's colors, read in the format of its `extension`.
 pub fn parse(extension: &str, text: &[u8]) -> Result<Scheme, Failure> {
+    read(extension, text)
+}
+
+/// A file of `extension`'s format (TOML, YAML, JSON or JSONC) read as a
+/// `T`: the theme files and the configuration files. A failure says
+/// where it is when the format's reader does.
+pub fn read<T: DeserializeOwned>(extension: &str, text: &[u8]) -> Result<T, Failure> {
     let failure = |at, message: String| Failure { at, message };
     let text = std::str::from_utf8(text).map_err(|e| failure(Some(line_column(text, e.valid_up_to())), "it is not UTF-8".to_owned()))?;
     match extension {
@@ -166,11 +173,11 @@ pub fn parse(extension: &str, text: &[u8]) -> Result<Scheme, Failure> {
         }),
         "json" => json(text),
         "jsonc" => json(&jsonc_to_json(text)),
-        _ => Err(failure(None, format!("a theme file ends in .{}", EXTENSIONS.join(", .")))),
+        _ => Err(failure(None, format!("the file must end in .{}", EXTENSIONS.join(", .")))),
     }
 }
 
-fn json(text: &str) -> Result<Scheme, Failure> {
+fn json<T: DeserializeOwned>(text: &str) -> Result<T, Failure> {
     serde_json::from_str(text).map_err(|e| {
         let mut message = e.to_string();
         // serde_json's message ends with where it is.
@@ -521,7 +528,7 @@ ui:
         assert_eq!(fails("toml", "background = \n").0, Some((1, 14)));
         assert_eq!(fails("json", "{\"background\": ").0, Some((1, 15)));
         assert_eq!(parse("toml", b"a = 1\n\xff").unwrap_err(), Failure { at: Some((2, 1)), message: "it is not UTF-8".to_owned() });
-        assert_eq!(fails("ini", "").1, "a theme file ends in .toml, .yaml, .yml, .json, .jsonc");
+        assert_eq!(fails("ini", "").1, "the file must end in .toml, .yaml, .yml, .json, .jsonc");
     }
 
     #[test]

@@ -1,9 +1,10 @@
-//! The configuration file, `$XDG_CONFIG_HOME/tapust/config`, read as
-//! ghostty reads its own (cli/args.zig, config/Config.zig): `key = value`
-//! lines and `#` comments, with ghostty's names and values for the options
-//! ghostty has and tapust's for the tmux ones. A line that cannot be applied
-//! is a diagnostic at its place and leaves its option as it was; the other
-//! lines still apply. The colors are not set here: they come from the theme
+//! The configuration file, `config.toml`, `.yaml`, `.yml`, `.json` or
+//! `.jsonc` in `$XDG_CONFIG_HOME/tapust`: tables of settings such as
+//! `[font]`, `[window]` and `[tmux]`, whose values take the forms of
+//! ghostty's options where ghostty has them and tapust's for the others.
+//! A setting that cannot be applied is a diagnostic naming it
+//! (`font.size`) and leaves its option as it was; the other settings
+//! still apply. The colors are not set here: they come from the theme
 //! file that `theme` names (see scheme).
 
 use std::collections::HashSet;
@@ -16,6 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use mux::{CopyAction, Key, ModeKeys};
+use serde_json::Value;
 use term::{CursorShape, Palette};
 
 use crate::bindings::{Keybinds, MAX_POINTS, MIN_POINTS};
@@ -268,39 +270,74 @@ impl Config {
 /// A line that could not be applied, or a file that could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
-    /// The file and the line in it.
-    pub location: Option<(PathBuf, usize)>,
-    /// The column at the location, which a theme file's errors know.
+    /// The file and the line in it, where the error's reader knows it.
+    pub location: Option<(PathBuf, Option<usize>)>,
+    /// The column at the line, which a file's syntax errors know.
     pub column: Option<usize>,
+    /// The setting, as the file names it (`font.size`).
     pub key: String,
     pub message: String,
 }
 
-/// ghostty's Diagnostic.format: `path:line:key: message`.
+/// ghostty's Diagnostic.format: `path:line:key: message`, or
+/// `path: key: message` without the line.
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some((path, line)) = &self.location {
-            write!(f, "{}:{line}:", path.display())?;
-            if let Some(column) = self.column {
-                write!(f, "{column}:")?;
+            write!(f, "{}:", path.display())?;
+            match line {
+                Some(line) => {
+                    write!(f, "{line}:")?;
+                    if let Some(column) = self.column {
+                        write!(f, "{column}:")?;
+                    }
+                }
+                None => f.write_str(" ")?,
             }
         }
         if !self.key.is_empty() {
             write!(f, "{}: ", self.key)?;
-        } else if self.location.is_some() {
+        } else if matches!(self.location, Some((_, Some(_)))) {
             f.write_str(" ")?;
         }
         f.write_str(&self.message)
     }
 }
 
-/// The configuration file: `$XDG_CONFIG_HOME/tapust/config`, with
+/// The configuration directory: `$XDG_CONFIG_HOME/tapust`, with
 /// `~/.config` for an unset or empty XDG_CONFIG_HOME (`%APPDATA%` on
 /// Windows).
-pub fn path() -> Result<PathBuf, String> {
+pub fn dir() -> Result<PathBuf, String> {
     match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => Ok(PathBuf::from(dir).join("tapust").join("config")),
-        None => Ok(config_home()?.join("tapust").join("config")),
+        Some(dir) => Ok(PathBuf::from(dir).join("tapust")),
+        None => Ok(config_home()?.join("tapust")),
+    }
+}
+
+/// The configuration file to open: the one there is, else `config.toml`,
+/// to be made.
+pub fn path() -> Result<PathBuf, String> {
+    let dir = dir()?;
+    Ok(find(&dir)?.unwrap_or_else(|| dir.join("config.toml")))
+}
+
+/// The configuration file in `dir`: the one `config.<extension>` there
+/// is, or none. Two of them, or only ghostty's `config` of old, are
+/// errors that read none.
+fn find(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let found: Vec<PathBuf> = EXTENSIONS.iter().map(|e| dir.join(format!("config.{e}"))).filter(|p| p.is_file()).collect();
+    match found.as_slice() {
+        [] if dir.join("config").is_file() => Err(format!(
+            "{} is no longer read: write the settings in one of config.{} there",
+            dir.join("config").display(),
+            EXTENSIONS.join(", config.")
+        )),
+        [] => Ok(None),
+        [one] => Ok(Some(one.clone())),
+        many => {
+            let names: Vec<String> = many.iter().map(|p| p.display().to_string()).collect();
+            Err(format!("only one configuration file is read, and there are {}", names.join(" and ")))
+        }
     }
 }
 
@@ -341,14 +378,80 @@ pub fn home() -> Option<PathBuf> {
 /// dark one when `dark`); `font_exists` tells the font families there are.
 pub fn load(font_exists: &dyn Fn(&str) -> bool, dark: bool) -> (Config, Vec<Diagnostic>) {
     let mut loader = Loader::new(font_exists);
-    match path() {
-        Ok(path) => {
-            loader.load(&path);
-            loader.load_theme(&path.with_file_name("themes"), dark);
+    match dir() {
+        Ok(dir) => {
+            match find(&dir) {
+                Ok(Some(path)) => loader.load(&path),
+                Ok(None) => {}
+                Err(message) => loader.error(message),
+            }
+            loader.load_theme(&dir.join("themes"), dark);
         }
         Err(message) => loader.error(message),
     }
     (loader.config, loader.diagnostics)
+}
+
+/// The settings of each table of the file, as the options they set are
+/// named in `Loader::set`.
+const SETTINGS: &[(&str, &str, &str)] = &[
+    ("font", "family", "font-family"),
+    ("font", "size", "font-size"),
+    ("cursor", "style", "cursor-style"),
+    ("cursor", "blink", "cursor-style-blink"),
+    ("window", "theme", "window-theme"),
+    ("window", "decoration", "window-decoration"),
+    ("window", "subtitle", "window-subtitle"),
+    ("window", "width", "window-width"),
+    ("window", "height", "window-height"),
+    ("window", "background-opacity", "background-opacity"),
+    ("window", "background-opacity-cells", "background-opacity-cells"),
+    ("window", "padding-x", "window-padding-x"),
+    ("window", "padding-y", "window-padding-y"),
+    ("window", "padding-balance", "window-padding-balance"),
+    ("window", "padding-color", "window-padding-color"),
+    ("window", "confirm-close", "confirm-close-surface"),
+    ("tab-bar", "show", "window-show-tab-bar"),
+    ("tab-bar", "position", "tab-bar-position"),
+    ("tab-bar", "new-tab-position", "window-new-tab-position"),
+    ("terminal", "command", "command"),
+    ("terminal", "working-directory", "working-directory"),
+    ("terminal", "copy-on-select", "copy-on-select"),
+    ("terminal", "scrollback-lines", "scrollback-lines"),
+    ("split", "unfocused-opacity", "unfocused-split-opacity"),
+    ("split", "resize-step", "split-resize-step"),
+    ("split", "resize-transition", "split-resize-transition"),
+    ("split", "inherit-profile", "split-inherit-profile"),
+    ("tmux", "prefix", "tmux-prefix"),
+    ("tmux", "mode-keys", "tmux-mode-keys"),
+    ("tmux", "copy-action", "tmux-copy-action"),
+    ("profiles", "default", "default-profile"),
+];
+
+/// ghostty's color options, which a theme file sets in tapust.
+const COLORS: [&str; 9] = [
+    "background",
+    "foreground",
+    "palette",
+    "cursor-color",
+    "cursor-text",
+    "selection-foreground",
+    "selection-background",
+    "unfocused-split-fill",
+    "split-divider-color",
+];
+
+/// A scalar setting as `Loader::set` takes it: a string as it is, a
+/// number or a boolean as written, nothing (JSON's and YAML's null) as the
+/// empty value that resets the option.
+fn scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Null => Some(String::new()),
+        Value::Array(_) | Value::Object(_) => None,
+    }
 }
 
 #[derive(Debug)]
@@ -369,8 +472,8 @@ struct Loader<'a> {
     includes: Vec<(PathBuf, bool)>,
     next_include: usize,
     font_exists: &'a dyn Fn(&str) -> bool,
-    /// Where the `theme` line that took effect is.
-    theme_location: Option<(PathBuf, usize)>,
+    /// The file whose `theme` took effect.
+    theme_location: Option<(PathBuf, Option<usize>)>,
 }
 
 impl Loader<'_> {
@@ -395,12 +498,7 @@ impl Loader<'_> {
         match find_theme(name, themes) {
             Ok((path, extension, text)) => match scheme::parse(extension, &text) {
                 Ok(scheme) => self.config.scheme = scheme,
-                Err(failure) => self.diagnostics.push(Diagnostic {
-                    location: Some((path, failure.at.map_or(1, |(line, _)| line))),
-                    column: failure.at.map(|(_, column)| column),
-                    key: String::new(),
-                    message: failure.message,
-                }),
+                Err(failure) => self.failure(&path, failure),
             },
             Err(messages) => {
                 for message in messages {
@@ -415,13 +513,23 @@ impl Loader<'_> {
         self.diagnostics.push(Diagnostic { location: None, column: None, key: String::new(), message });
     }
 
-    /// The file at `path`, if there is one, then the files `config-file`
-    /// names, each after the file that names it was read (ghostty's
-    /// loadRecursiveFiles), each once.
+    /// A file's syntax error, at its line and column where its reader knows
+    /// them.
+    fn failure(&mut self, path: &Path, failure: scheme::Failure) {
+        self.diagnostics.push(Diagnostic {
+            location: Some((path.to_owned(), failure.at.map(|(line, _)| line))),
+            column: failure.at.map(|(_, column)| column),
+            key: String::new(),
+            message: failure.message,
+        });
+    }
+
+    /// The file at `path`, then the files its `config-file` names, each
+    /// after the file that names it was read (ghostty's loadRecursiveFiles),
+    /// each once.
     fn load(&mut self, path: &Path) {
         match std::fs::read(path) {
-            Ok(bytes) => self.text(path, &bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(bytes) => self.file(path, &bytes),
             Err(err) => self.error(format!("error reading config file {}: {err}", path.display())),
         }
         let mut read = HashSet::new();
@@ -435,54 +543,176 @@ impl Loader<'_> {
                 continue;
             }
             match std::fs::read(&include) {
-                Ok(bytes) => self.text(&include, &bytes),
+                Ok(bytes) => self.file(&include, &bytes),
                 Err(err) if optional && err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => self.error(format!("error opening config-file {}: {err}", include.display())),
             }
         }
     }
 
-    /// ghostty's LineIterator: lines trimmed of blanks, without the blank
-    /// ones and the comments; the key before the first `=`, the value after
-    /// it without the quotes around it.
-    fn text(&mut self, path: &Path, bytes: &[u8]) {
-        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-        for (n, raw) in bytes.split(|&b| b == b'\n').enumerate() {
-            let location = Some((path.to_owned(), n + 1));
-            let Ok(line) = std::str::from_utf8(raw) else {
-                let message = "the line is not valid UTF-8".to_owned();
-                self.diagnostics.push(Diagnostic { location, column: None, key: String::new(), message });
-                continue;
-            };
-            let line = line.trim_matches([' ', '\t', '\r']);
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (key, value) = match line.split_once('=') {
-                Some((key, value)) => (key.trim_matches([' ', '\t']), Some(unquote(value.trim_matches([' ', '\t'])))),
-                None => (line, None),
-            };
-            let dir = path.parent().unwrap_or(Path::new("/"));
-            let location = (path.to_owned(), n + 1);
-            if self.apply(key, value, dir, location.clone()) && key == "theme" {
-                self.theme_location = Some(location);
+    /// A configuration file of `bytes`, read in the format of its
+    /// extension: its tables of settings, and the settings outside them.
+    fn file(&mut self, path: &Path, bytes: &[u8]) {
+        let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+        let tree: Value = match scheme::read(extension, bytes) {
+            Ok(tree) => tree,
+            Err(failure) => return self.failure(path, failure),
+        };
+        let at = (path.to_owned(), None);
+        let tree = match tree {
+            Value::Object(tree) => tree,
+            // YAML's empty file, or one of comments alone.
+            Value::Null => return,
+            _ => return self.wrong(&at, "", "the file must be a table of settings"),
+        };
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        for (name, value) in &tree {
+            match (name.as_str(), value) {
+                ("theme", value) => {
+                    if self.theme(&at, value) {
+                        self.theme_location = Some(at.clone());
+                    }
+                }
+                ("keybind" | "config-file", Value::Array(items)) => {
+                    for (i, item) in items.iter().enumerate() {
+                        self.setting(&at, &format!("{name}[{i}]"), name, item, dir);
+                    }
+                }
+                ("keybind" | "config-file", Value::Null) => self.setting(&at, name, name, value, dir),
+                ("keybind" | "config-file", _) => self.wrong(&at, name, "it must be a list"),
+                ("profiles", Value::Object(table)) => {
+                    for (key, value) in table {
+                        let path = format!("profiles.{key}");
+                        match key.as_str() {
+                            "list" => self.profiles(&at, value),
+                            _ => self.table_setting(&at, "profiles", key, &path, value, dir),
+                        }
+                    }
+                }
+                (table, Value::Object(settings)) if SETTINGS.iter().any(|(t, _, _)| *t == table) => {
+                    for (key, value) in settings {
+                        self.table_setting(&at, table, key, &format!("{table}.{key}"), value, dir);
+                    }
+                }
+                (table, _) if SETTINGS.iter().any(|(t, _, _)| *t == table) => {
+                    self.wrong(&at, table, "it must be a table of settings");
+                }
+                (color, _) if COLORS.contains(&color) => {
+                    self.wrong(&at, color, "colors are set in the theme file that theme names");
+                }
+                (other, _) => self.wrong(&at, other, "unknown field"),
             }
         }
     }
 
-    /// Applies one line, or tells why it could not at `location`.
-    fn apply(&mut self, key: &str, value: Option<&str>, dir: &Path, location: (PathBuf, usize)) -> bool {
-        let Err(err) = self.set(key, value, dir) else { return true };
-        let values = valid_values(key);
+    /// The setting `key` of `table`, by the option it sets.
+    fn table_setting(&mut self, at: &(PathBuf, Option<usize>), table: &str, key: &str, path: &str, value: &Value, dir: &Path) {
+        match SETTINGS.iter().find(|(t, k, _)| *t == table && *k == key) {
+            Some((_, _, option)) => self.setting(at, path, option, value, dir),
+            None => self.wrong(at, path, "unknown field"),
+        }
+    }
+
+    /// The setting the file names `path`, which sets `option`: a scalar,
+    /// or for the padding a pair of numbers.
+    fn setting(&mut self, at: &(PathBuf, Option<usize>), path: &str, option: &str, value: &Value, dir: &Path) {
+        let padding = option.starts_with("window-padding-");
+        let text = match value {
+            Value::Array(pair) if padding && pair.len() == 2 => {
+                pair.iter().map(scalar).collect::<Option<Vec<_>>>().map(|pair| pair.join(","))
+            }
+            value => scalar(value),
+        };
+        match text {
+            Some(text) => self.apply(at, path, option, &text, dir),
+            None if padding => self.wrong(at, path, "it must be a number, or two for both sides"),
+            None => self.wrong(at, path, "it must be one value"),
+        }
+    }
+
+    /// `theme`: one theme, or a light and a dark one; nothing for none.
+    /// Returns whether it took effect.
+    fn theme(&mut self, at: &(PathBuf, Option<usize>), value: &Value) -> bool {
+        let name = |value: Option<&Value>| match value {
+            Some(Value::String(name)) if !name.is_empty() => expand_home(name).ok().map(|p| p.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        self.config.theme = match value {
+            Value::Null => None,
+            Value::String(_) => match name(Some(value)) {
+                Some(theme) => Some(Theme { light: theme.clone(), dark: theme }),
+                None => {
+                    self.wrong(at, "theme", "it must name a theme");
+                    return false;
+                }
+            },
+            Value::Object(pair) => match (name(pair.get("light")), name(pair.get("dark"))) {
+                (Some(light), Some(dark)) if pair.len() == 2 => Some(Theme { light, dark }),
+                _ => {
+                    self.wrong(at, "theme", "a theme pair is { light = NAME, dark = NAME }");
+                    return false;
+                }
+            },
+            _ => {
+                self.wrong(at, "theme", "it must name a theme, or a light and a dark one");
+                return false;
+            }
+        };
+        true
+    }
+
+    /// `profiles.list`: the profiles, each `{ name, command }`, in their
+    /// order; nothing for none.
+    fn profiles(&mut self, at: &(PathBuf, Option<usize>), value: &Value) {
+        let items = match value {
+            Value::Null => return self.config.profiles.clear(),
+            Value::Array(items) => items,
+            _ => return self.wrong(at, "profiles.list", "it must be a list of { name, command }"),
+        };
+        let mut profiles: Vec<Profile> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let path = format!("profiles.list[{i}]");
+            let field = |key: &str| item.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let fields = item.as_object().is_some_and(|o| o.len() == 2);
+            let (Some(name), Some(line), true) = (field("name"), field("command"), fields) else {
+                self.wrong(at, &path, "a profile is { name = NAME, command = COMMAND }");
+                continue;
+            };
+            let command = match command(line) {
+                Ok(command) => command,
+                Err(_) => {
+                    self.wrong(at, &format!("{path}.command"), "it must be a command line");
+                    continue;
+                }
+            };
+            // A name given again keeps its place with the new command.
+            match profiles.iter_mut().find(|p| p.name == name) {
+                Some(profile) => profile.command = command,
+                None => profiles.push(Profile { name: name.to_owned(), command }),
+            }
+        }
+        self.config.profiles = profiles;
+    }
+
+    /// A diagnostic of the setting the file names `path`.
+    fn wrong(&mut self, at: &(PathBuf, Option<usize>), path: &str, message: &str) {
+        let location = Some(at.clone());
+        self.diagnostics.push(Diagnostic { location, column: None, key: path.to_owned(), message: message.to_owned() });
+    }
+
+    /// Applies `text` to `option`, or tells why it could not, naming the
+    /// setting as the file does (`path`).
+    fn apply(&mut self, at: &(PathBuf, Option<usize>), path: &str, option: &str, text: &str, dir: &Path) {
+        let Err(err) = self.set(option, Some(text), dir) else { return };
+        let values = valid_values(option);
         let message = match err {
             Error::Unknown => "unknown field".to_owned(),
             Error::Required => format!("value required{values}"),
-            Error::Invalid => format!("invalid value \"{}\"{values}", value.unwrap_or_default()),
-            Error::Hint(hint) => format!("invalid value \"{}\", {hint}", value.unwrap_or_default()),
+            Error::Invalid => format!("invalid value \"{text}\"{values}"),
+            Error::Hint(hint) => format!("invalid value \"{text}\", {hint}"),
             Error::Message(message) => message,
         };
-        self.diagnostics.push(Diagnostic { location: Some(location), column: None, key: key.to_owned(), message });
-        false
+        self.wrong(at, path, &message);
     }
 
     /// Applies one line; an empty value resets the option to its default
@@ -493,21 +723,12 @@ impl Loader<'_> {
         match key {
             "font-family" => match required(value)? {
                 "" => c.font_family = None,
-                _ if c.font_family.is_some() => {
-                    return Err(Error::Message(
-                        "tapust has no fallback font families: set font-family = \"\" before another family".to_owned(),
-                    ));
-                }
                 family if !(self.font_exists)(family) => {
                     return Err(Error::Hint("no font family has that name".to_owned()));
                 }
                 family => c.font_family = Some(family.to_owned()),
             },
             "font-size" => c.font_size = or_default(value, default.font_size, font_size)?,
-            "background" | "foreground" | "palette" | "cursor-color" | "cursor-text" | "selection-foreground"
-            | "selection-background" | "unfocused-split-fill" | "split-divider-color" => {
-                return Err(Error::Message("colors are set in the theme file that theme names".to_owned()));
-            }
             "cursor-style" => c.cursor_style = or_default(value, default.cursor_style, |v| one_of(v, CURSOR_STYLES))?,
             "cursor-style-blink" => {
                 c.cursor_style_blink = match value {
@@ -571,7 +792,6 @@ impl Loader<'_> {
             "split-resize-transition" => {
                 c.split_resize_transition = or_default(value, default.split_resize_transition, duration)?
             }
-            "theme" => c.theme = optional(value, theme)?,
             "window-theme" => c.window_theme = or_default(value, default.window_theme, |v| one_of(v, WINDOW_THEMES))?,
             "background-opacity" => {
                 c.background_opacity = or_default(value, default.background_opacity, |v| fraction(v, 0.0))?
@@ -645,35 +865,6 @@ fn file_path(value: &str, dir: &Path) -> Result<Option<(PathBuf, bool)>, Error> 
     let path = real_path(&dir.join(expand_home(file)?))
         .map_err(|err| Error::Message(format!("error resolving file path {file}: {err}")))?;
     Ok(Some((path, optional)))
-}
-
-/// ghostty's Theme.parseCLI: one name or path, or `light:NAME,dark:NAME`
-/// in any order (a `,`, `:` or `=` makes a pair), with `~/` expanded.
-fn theme(value: &str) -> Result<Theme, Error> {
-    let name = |v: &str| -> Result<String, Error> {
-        let v = unquote(v.trim_matches([' ', '\t']));
-        match v.strip_prefix("~/") {
-            Some(_) => Ok(expand_home(v)?.to_string_lossy().into_owned()),
-            None => Ok(v.to_owned()),
-        }
-    };
-    if !value.contains([',', ':', '=']) {
-        let theme = name(value)?;
-        return Ok(Theme { light: theme.clone(), dark: theme });
-    }
-    let (mut light, mut dark) = (None, None);
-    for entry in value.split(',') {
-        let (key, theme) = entry.split_once(':').ok_or(Error::Invalid)?;
-        match key.trim_matches([' ', '\t']) {
-            "light" => light = Some(name(theme)?),
-            "dark" => dark = Some(name(theme)?),
-            _ => return Err(Error::Invalid),
-        }
-    }
-    match (light, dark) {
-        (Some(light), Some(dark)) => Ok(Theme { light, dark }),
-        _ => Err(Error::Hint("a theme pair needs both light: and dark:".to_owned())),
-    }
 }
 
 /// ghostty's theme.open with tapust's theme files: an absolute path, or a
@@ -1018,16 +1209,17 @@ mod tests {
         matches!(name, "JetBrains Mono" | "Fira Code" | "monospace")
     }
 
-    /// The configuration of `text` read as the file `/c/config`, and its
-    /// diagnostics as the error dialog lists them.
-    fn parse_bytes(text: &[u8]) -> (Config, Vec<String>) {
+    /// The configuration of `text` read as the file `/c/config.<extension>`,
+    /// and its diagnostics as the error dialog lists them.
+    fn parse_as(extension: &str, text: &[u8]) -> (Config, Vec<String>) {
         let mut loader = Loader::new(&fonts);
-        loader.text(Path::new("/c/config"), text);
+        loader.file(Path::new(&format!("/c/config.{extension}")), text);
         (loader.config, loader.diagnostics.iter().map(ToString::to_string).collect())
     }
 
+    /// `text` read as `/c/config.toml`.
     fn parse(text: &str) -> (Config, Vec<String>) {
-        parse_bytes(text.as_bytes())
+        parse_as("toml", text.as_bytes())
     }
 
     fn ok(text: &str) -> Config {
@@ -1038,6 +1230,11 @@ mod tests {
 
     fn errors(text: &str) -> Vec<String> {
         parse(text).1
+    }
+
+    /// The diagnostic of the setting `path` of `/c/config.toml`.
+    fn error(path: &str, message: &str) -> String {
+        format!("/c/config.toml: {path}: {message}")
     }
 
     fn rgb(v: u32) -> Rgb {
@@ -1056,97 +1253,66 @@ mod tests {
         assert_eq!(c.term_palette().cursor, None);
     }
 
+    // A setting that cannot be applied names itself as the file does and
+    // leaves its option; the others still apply.
     #[test]
-    fn lines_read_as_ghostty_reads_them() {
-        let c = ok(concat!(
-            "\u{feff}# a comment\n",
-            "\n",
-            "  font-size=14  \r\n",
-            "\tunfocused-split-opacity =  \"0.4\"\n",
-            "   # an indented comment\n",
-            "font-family = \"Fira Code\"\n",
-            "cursor-style-blink\n",
+    fn errors_name_their_setting_and_the_rest_applies() {
+        let (c, d) = parse(concat!(
+            "foo = \"bar\"\n",
+            "font = 13\n",
+            "keybind = \"ctrl+a=select_all\"\n",
+            "[cursor]\nstyle = \"beam\"\n",
+            "[terminal]\nscrollback-lines = \"nope\"\ncommand = { line = \"fish\" }\n",
+            "[tmux]\nprefix = \"X-a\"\nweight = 1\n",
+            "[split]\nresize-step = 12\n",
         ));
-        assert_eq!(c.font_size, 14.0);
-        assert_eq!(c.unfocused_split_opacity, 0.4);
-        assert_eq!(c.font_family.as_deref(), Some("Fira Code"));
-        assert_eq!(c.cursor_style_blink, Some(true));
-        // Only a value between quotes loses them.
-        assert_eq!(errors("scrollback-lines = \"5"), ["/c/config:1:scrollback-lines: invalid value \"\"5\""]);
-    }
-
-    #[test]
-    fn errors_name_their_line_and_the_rest_applies() {
-        let (c, d) = parse_bytes(
-            b"font-size = 16\nfoo = bar\nscrollback-lines = nope\ncursor-style = beam\nscrollback-lines\n\
-              scrollback-lines = 500\ntmux-prefix = X-a\nfont-size\nkeybind = ctrl+a=new_tab\n\xff = 1\n",
-        );
         assert_eq!(
             d,
             [
-                "/c/config:2:foo: unknown field",
-                "/c/config:3:scrollback-lines: invalid value \"nope\"",
-                "/c/config:4:cursor-style: invalid value \"beam\", valid values are: block, bar, underline, block_hollow",
-                "/c/config:5:scrollback-lines: value required",
-                "/c/config:7:tmux-prefix: bad key: X-a",
-                "/c/config:8:font-size: value required",
-                "/c/config:9:keybind: invalid value \"ctrl+a=new_tab\"",
-                "/c/config:10: the line is not valid UTF-8",
+                error("foo", "unknown field"),
+                error("font", "it must be a table of settings"),
+                error("keybind", "it must be a list"),
+                error("cursor.style", "invalid value \"beam\", valid values are: block, bar, underline, block_hollow"),
+                error("terminal.scrollback-lines", "invalid value \"nope\""),
+                error("terminal.command", "it must be one value"),
+                error("tmux.prefix", "bad key: X-a"),
+                error("tmux.weight", "unknown field"),
             ]
         );
-        assert_eq!((c.font_size, c.scrollback_lines), (16.0, 500));
+        assert_eq!(c.split_resize_step, Some(12.0));
     }
 
     #[test]
-    fn an_empty_value_resets_the_option() {
-        let c = ok(
-            "font-size = 20\nfont-size =\nscrollback-lines = 5\nscrollback-lines = \"\"\ncursor-style = bar\ncursor-style =",
-        );
-        assert_eq!(c, Config::default());
-    }
-
-    #[test]
-    fn one_font_family_that_fontconfig_has() {
-        assert_eq!(ok("font-family = Fira Code").font_family(), "Fira Code");
-        assert_eq!(ok("font-family = monospace").font_family(), "monospace");
-        let (c, d) = parse(
-            "font-family = Fira Code\nfont-family = JetBrains Mono\nfont-family = \"\"\n\
-             font-family = JetBrains Mono\nfont-family = \"\"\nfont-family = Comic Sans",
-        );
-        assert_eq!(c.font_family, None);
+    fn one_font_family_that_the_system_has() {
+        assert_eq!(ok("[font]\nfamily = \"Fira Code\"").font_family(), "Fira Code");
+        assert_eq!(ok("[font]\nfamily = \"monospace\"").font_family(), "monospace");
+        assert_eq!(ok("[font]\nfamily = \"\"").font_family, None);
         assert_eq!(
-            d,
-            [
-                "/c/config:2:font-family: tapust has no fallback font families: set font-family = \"\" before another family",
-                "/c/config:6:font-family: invalid value \"Comic Sans\", no font family has that name",
-            ]
+            errors("[font]\nfamily = \"Comic Sans\""),
+            [error("font.family", "invalid value \"Comic Sans\", no font family has that name")]
         );
     }
 
     #[test]
     fn font_sizes_within_what_tapust_draws() {
-        assert_eq!(ok("font-size = 13.5").font_size, 13.5);
-        assert_eq!(ok("font-size = 4\nfont-size = 72").font_size, 72.0);
-        for size in ["3.9", "73", "big", "NaN", "inf"] {
-            let message = match size {
-                "big" => format!("/c/config:1:font-size: invalid value \"{size}\""),
-                _ => format!(
-                    "/c/config:1:font-size: invalid value \"{size}\", tapust's font sizes are from 4 to 72 points"
-                ),
+        assert_eq!(ok("[font]\nsize = 13.5").font_size, 13.5);
+        assert_eq!(ok("[font]\nsize = 72").font_size, 72.0);
+        for size in ["3.9", "73", "\"big\"", "\"NaN\"", "\"inf\""] {
+            let shown = size.trim_matches('"');
+            let message = match shown {
+                "big" => format!("invalid value \"{shown}\""),
+                _ => format!("invalid value \"{shown}\", tapust's font sizes are from 4 to 72 points"),
             };
-            assert_eq!(errors(&format!("font-size = {size}")), [message]);
+            assert_eq!(errors(&format!("[font]\nsize = {size}")), [error("font.size", &message)]);
         }
     }
 
     // Colors are the theme file's alone.
     #[test]
     fn colors_cannot_be_set_here() {
-        for key in ["background", "foreground", "palette", "cursor-color", "cursor-text", "selection-foreground",
-            "selection-background", "unfocused-split-fill", "split-divider-color"]
-        {
-            let message = format!("/c/config:1:{key}: colors are set in the theme file that theme names");
-            assert_eq!(errors(&format!("{key} = #102030")), std::slice::from_ref(&message));
-            assert_eq!(errors(key), [message]);
+        for key in COLORS {
+            let message = error(key, "colors are set in the theme file that theme names");
+            assert_eq!(errors(&format!("{key} = \"#102030\"")), [message]);
         }
     }
 
@@ -1164,207 +1330,163 @@ mod tests {
 
     #[test]
     fn cursor_style_and_blink() {
-        let c = ok("cursor-style = block_hollow\ncursor-style-blink = false");
+        let c = ok("[cursor]\nstyle = \"block_hollow\"\nblink = false");
         assert_eq!((c.cursor_style, c.cursor_style_blink), (CursorShape::BlockHollow, Some(false)));
-        for (text, blink) in [("t", Some(true)), ("1", Some(true)), ("F", Some(false)), ("0", Some(false))] {
-            assert_eq!(ok(&format!("cursor-style-blink = {text}")).cursor_style_blink, blink);
+        // ghostty's other ways of writing a boolean.
+        for (text, blink) in [("\"t\"", Some(true)), ("1", Some(true)), ("\"F\"", Some(false)), ("0", Some(false))] {
+            assert_eq!(ok(&format!("[cursor]\nblink = {text}")).cursor_style_blink, blink);
         }
-        assert_eq!(ok("cursor-style-blink = true\ncursor-style-blink =").cursor_style_blink, None);
-        assert_eq!(errors("cursor-style-blink = yes"), ["/c/config:1:cursor-style-blink: invalid value \"yes\""]);
+        assert_eq!(errors("[cursor]\nblink = \"yes\""), [error("cursor.blink", "invalid value \"yes\"")]);
         let shapes = [("bar", CursorShape::Bar), ("underline", CursorShape::Underline), ("block", CursorShape::Block)];
         for (text, shape) in shapes {
-            assert_eq!(ok(&format!("cursor-style = {text}")).cursor_style, shape);
+            assert_eq!(ok(&format!("[cursor]\nstyle = \"{text}\"")).cursor_style, shape);
         }
     }
 
     #[test]
-    fn profiles_repeat_in_order_and_reset() {
+    fn profiles_are_a_list_in_order() {
         let shell = |line: &str| Command::Shell(line.to_owned());
-        let c = ok("profile = PowerShell = pwsh -NoLogo\nprofile = Ubuntu = direct:wsl.exe -d Ubuntu\ndefault-profile = Ubuntu");
+        // A name given again keeps its place; `=` may be in names and commands.
+        let c = ok(r#"[profiles]
+default = "b"
+list = [{ name = "a=1", command = "x" }, { name = "b", command = "y" }, { name = "a=1", command = "env A=1 x" }]
+"#);
         let expected = [
-            Profile { name: "PowerShell".into(), command: shell("pwsh -NoLogo") },
-            Profile { name: "Ubuntu".into(), command: Command::Direct(vec!["wsl.exe".into(), "-d".into(), "Ubuntu".into()]) },
+            Profile { name: "a=1".into(), command: shell("env A=1 x") },
+            Profile { name: "b".into(), command: shell("y") },
         ];
-        assert_eq!(c.profiles, expected);
-        assert_eq!(c.default_profile.as_deref(), Some("Ubuntu"));
-        // A name set again keeps its place; `=` may appear in the command.
-        let c = ok("profile = a = x\nprofile = b = y\nprofile = a = env A=1 x");
-        assert_eq!(c.profiles, [Profile { name: "a".into(), command: shell("env A=1 x") }, Profile { name: "b".into(), command: shell("y") }]);
-        assert_eq!(ok("profile = a = x\nprofile =").profiles, []);
-        assert_eq!(ok("default-profile = a\ndefault-profile =").default_profile, None);
+        assert_eq!((c.profiles.as_slice(), c.default_profile.as_deref()), (&expected[..], Some("b")));
         assert!(!ok("").split_inherit_profile);
-        assert!(ok("split-inherit-profile = true").split_inherit_profile);
-        assert!(!ok("split-inherit-profile = true\nsplit-inherit-profile =").split_inherit_profile);
-        for bad in ["profile = no command", "profile = = x", "profile = a ="] {
-            assert_eq!(errors(bad).len(), 1, "{bad:?}");
-        }
+        assert!(ok("[split]\ninherit-profile = true").split_inherit_profile);
+        let profile = "a profile is { name = NAME, command = COMMAND }";
+        assert_eq!(
+            errors(r#"[profiles]
+list = [{ name = "a" }, { name = "b", command = "" }, { name = "c", command = "x", icon = "i" }, { name = "d", command = "direct:" }, "e"]
+"#),
+            [
+                error("profiles.list[0]", profile),
+                error("profiles.list[1]", profile),
+                error("profiles.list[2]", profile),
+                error("profiles.list[3].command", "it must be a command line"),
+                error("profiles.list[4]", profile),
+            ]
+        );
+        assert_eq!(errors("[profiles]\nlist = \"a\""), [error("profiles.list", "it must be a list of { name, command }")]);
     }
 
     #[test]
     fn commands_as_ghostty_takes_them() {
+        let command = |line: &str| ok(&format!("[terminal]\ncommand = \"{line}\"")).command;
         let shell = |line: &str| Some(Command::Shell(line.to_owned()));
-        assert_eq!(ok("command = fish -l").command, shell("fish -l"));
-        assert_eq!(ok("command = shell: nvim 'a b'").command, shell("nvim 'a b'"));
-        assert_eq!(ok("command = foo:bar").command, shell("foo:bar"));
-        let direct = ok("command = direct:nvim  a b").command;
-        assert_eq!(direct, Some(Command::Direct(vec!["nvim".into(), "a".into(), "b".into()])));
-        assert_eq!(ok("command = fish\ncommand =").command, None);
-        assert_eq!(errors("command = direct:"), ["/c/config:1:command: value required"]);
+        assert_eq!(command("fish -l"), shell("fish -l"));
+        assert_eq!(command("shell: nvim 'a b'"), shell("nvim 'a b'"));
+        assert_eq!(command("foo:bar"), shell("foo:bar"));
+        assert_eq!(command("direct:nvim  a b"), Some(Command::Direct(vec!["nvim".into(), "a".into(), "b".into()])));
+        assert_eq!(errors("[terminal]\ncommand = \"direct:\""), [error("terminal.command", "value required")]);
     }
 
     #[test]
     fn working_directories() {
-        assert_eq!(ok("working-directory = home").working_directory, WorkingDirectory::Home);
-        assert_eq!(ok("working-directory = inherit").working_directory, WorkingDirectory::Inherit);
-        assert_eq!(ok("working-directory = \"/tmp\"").working_directory, WorkingDirectory::Path("/tmp".into()));
-        let under_home = ok("working-directory = ~/src").working_directory;
-        assert_eq!(under_home, WorkingDirectory::Path(home().unwrap().join("src")));
+        let directory = |text: &str| ok(&format!("[terminal]\nworking-directory = \"{text}\"")).working_directory;
+        assert_eq!(directory("home"), WorkingDirectory::Home);
+        assert_eq!(directory("inherit"), WorkingDirectory::Inherit);
+        assert_eq!(directory("/tmp"), WorkingDirectory::Path("/tmp".into()));
+        assert_eq!(directory("~/src"), WorkingDirectory::Path(home().unwrap().join("src")));
         assert_eq!(
-            errors("working-directory = src"),
-            [concat!(
-                "/c/config:1:working-directory: invalid value \"src\", ",
-                "it must be home, inherit, an absolute path or one that starts with ~/"
+            errors("[terminal]\nworking-directory = \"src\""),
+            [error(
+                "terminal.working-directory",
+                "invalid value \"src\", it must be home, inherit, an absolute path or one that starts with ~/"
             )]
         );
     }
 
     #[test]
-    fn copy_on_select_and_confirm_close_surface() {
+    fn copy_on_select_and_confirm_close() {
         for (text, mode) in [
-            ("none", CopyOnSelect::None),
-            ("primary", CopyOnSelect::Primary),
-            ("clipboard", CopyOnSelect::Clipboard),
-            ("both", CopyOnSelect::Both),
+            ("\"none\"", CopyOnSelect::None),
+            ("\"primary\"", CopyOnSelect::Primary),
+            ("\"clipboard\"", CopyOnSelect::Clipboard),
+            ("\"both\"", CopyOnSelect::Both),
             ("true", CopyOnSelect::Primary),
             ("false", CopyOnSelect::None),
         ] {
-            assert_eq!(ok(&format!("copy-on-select = {text}")).copy_on_select, mode);
+            assert_eq!(ok(&format!("[terminal]\ncopy-on-select = {text}")).copy_on_select, mode);
         }
         assert_eq!(
-            errors("copy-on-select = yes\ncopy-on-select"),
-            [
-                "/c/config:1:copy-on-select: invalid value \"yes\", valid values are: none, primary, clipboard, both",
-                "/c/config:2:copy-on-select: value required, valid values are: none, primary, clipboard, both",
-            ]
+            errors("[terminal]\ncopy-on-select = \"yes\""),
+            [error("terminal.copy-on-select", "invalid value \"yes\", valid values are: none, primary, clipboard, both")]
         );
-        let confirms = [("false", ConfirmClose::False), ("true", ConfirmClose::True), ("always", ConfirmClose::Always)];
+        let confirms = [("false", ConfirmClose::False), ("true", ConfirmClose::True), ("\"always\"", ConfirmClose::Always)];
         for (text, confirm) in confirms {
-            assert_eq!(ok(&format!("confirm-close-surface = {text}")).confirm_close_surface, confirm);
+            assert_eq!(ok(&format!("[window]\nconfirm-close = {text}")).confirm_close_surface, confirm);
         }
         assert_eq!(
-            errors("confirm-close-surface = never"),
-            ["/c/config:1:confirm-close-surface: invalid value \"never\", valid values are: false, true, always"]
+            errors("[window]\nconfirm-close = \"never\""),
+            [error("window.confirm-close", "invalid value \"never\", valid values are: false, true, always")]
         );
     }
 
     #[test]
     fn scrollback_lines() {
-        assert_eq!(ok("scrollback-lines = 0").scrollback_lines, 0);
-        assert_eq!(ok("scrollback-lines = 1_000_000").scrollback_lines, 1_000_000);
-        assert_eq!(ok("scrollback-lines = 0x100").scrollback_lines, 256);
-        for bad in ["-1", "1.5", "4294967296", "1__0", "lots"] {
-            let invalid = format!("/c/config:1:scrollback-lines: invalid value \"{bad}\"");
-            assert_eq!(errors(&format!("scrollback-lines = {bad}")), [invalid]);
+        let lines = |text: &str| ok(&format!("[terminal]\nscrollback-lines = {text}")).scrollback_lines;
+        assert_eq!((lines("0"), lines("1_000_000"), lines("0x100")), (0, 1_000_000, 256));
+        for bad in ["-1", "1.5", "4294967296", "\"lots\""] {
+            let message = format!("invalid value \"{}\"", bad.trim_matches('"'));
+            assert_eq!(errors(&format!("[terminal]\nscrollback-lines = {bad}")), [error("terminal.scrollback-lines", &message)]);
         }
     }
 
     #[test]
-    fn split_resize_step() {
+    fn split_resize_step_and_transition() {
+        let step = |text: &str| ok(&format!("[split]\nresize-step = {text}")).split_resize_step;
         assert_eq!(Config::default().split_resize_step, None);
-        assert_eq!(ok("split-resize-step = 40px").split_resize_step, Some(40.0));
-        assert_eq!(ok("split-resize-step = 12.5").split_resize_step, Some(12.5));
-        assert_eq!(ok("split-resize-step = 40px\nsplit-resize-step =").split_resize_step, None);
-        assert_eq!(errors("split-resize-step = 0px").len(), 1);
-        assert_eq!(errors("split-resize-step = wide"), ["/c/config:1:split-resize-step: invalid value \"wide\""]);
-    }
-
-    #[test]
-    fn split_resize_transition() {
-        use std::time::Duration;
+        assert_eq!((step("\"40px\""), step("12.5")), (Some(40.0), Some(12.5)));
+        assert_eq!(errors("[split]\nresize-step = 0").len(), 1);
+        assert_eq!(errors("[split]\nresize-step = \"wide\""), [error("split.resize-step", "invalid value \"wide\"")]);
+        let transition = |text: &str| ok(&format!("[split]\nresize-transition = {text}")).split_resize_transition;
         assert_eq!(Config::default().split_resize_transition, Duration::ZERO);
-        assert_eq!(ok("split-resize-transition = 150ms").split_resize_transition, Duration::from_millis(150));
-        assert_eq!(ok("split-resize-transition = 1s").split_resize_transition, Duration::from_secs(1));
-        assert_eq!(ok("split-resize-transition = 150ms\nsplit-resize-transition = 0").split_resize_transition, Duration::ZERO);
-        assert_eq!(ok("split-resize-transition = 150ms\nsplit-resize-transition =").split_resize_transition, Duration::ZERO);
-        assert_eq!(errors("split-resize-transition = ms"), ["/c/config:1:split-resize-transition: invalid value \"ms\""]);
-        assert_eq!(errors("split-resize-transition = 2m").len(), 1);
+        assert_eq!((transition("\"150ms\""), transition("\"1s\""), transition("0")), (
+            Duration::from_millis(150),
+            Duration::from_secs(1),
+            Duration::ZERO
+        ));
+        assert_eq!(errors("[split]\nresize-transition = \"ms\""), [error("split.resize-transition", "invalid value \"ms\"")]);
+        assert_eq!(errors("[split]\nresize-transition = \"2m\"").len(), 1);
     }
 
     #[test]
     fn tmux_options() {
-        let ctrl_a = mux::parse_key("C-a").unwrap();
-        assert_eq!(ok("tmux-prefix = C-a").tmux_prefix, ctrl_a);
-        assert_eq!(ok("tmux-prefix = None").tmux_prefix, None);
-        assert_eq!(ok("tmux-prefix = C-a\ntmux-prefix =").tmux_prefix, Some(mux::DEFAULT_PREFIX));
-        assert_eq!(ok("tmux-mode-keys = vi").tmux_mode_keys, Some(ModeKeys::Vi));
-        assert_eq!(ok("tmux-mode-keys = emacs").tmux_mode_keys, Some(ModeKeys::Emacs));
-        assert_eq!(ok("tmux-mode-keys = vi\ntmux-mode-keys =").tmux_mode_keys, None);
-        let invalid = "/c/config:1:tmux-mode-keys: invalid value \"Vi\", valid values are: emacs, vi";
-        assert_eq!(errors("tmux-mode-keys = Vi"), [invalid]);
+        let tmux = |text: &str| ok(&format!("[tmux]\n{text}"));
+        assert_eq!(tmux("prefix = \"C-a\"").tmux_prefix, mux::parse_key("C-a").unwrap());
+        assert_eq!(tmux("prefix = \"None\"").tmux_prefix, None);
+        assert_eq!(tmux("mode-keys = \"vi\"").tmux_mode_keys, Some(ModeKeys::Vi));
+        assert_eq!(tmux("mode-keys = \"emacs\"").tmux_mode_keys, Some(ModeKeys::Emacs));
+        assert_eq!(
+            errors("[tmux]\nmode-keys = \"Vi\""),
+            [error("tmux.mode-keys", "invalid value \"Vi\", valid values are: emacs, vi")]
+        );
         // The copy keys copy and leave copy mode, as tmux's tables bind them.
         assert_eq!(Config::default().tmux_copy_action, CopyAction::CopyPipeAndCancel);
-        assert_eq!(ok("tmux-copy-action = copy-selection").tmux_copy_action, CopyAction::CopySelection);
-        assert_eq!(ok("tmux-copy-action = copy-selection-no-clear").tmux_copy_action, CopyAction::CopySelectionNoClear);
-        let reset = ok("tmux-copy-action = copy-selection\ntmux-copy-action =");
-        assert_eq!(reset.tmux_copy_action, CopyAction::CopyPipeAndCancel);
-        let invalid = "/c/config:1:tmux-copy-action: invalid value \"copy-pipe\", valid values are: \
-                       copy-pipe-and-cancel, copy-selection, copy-selection-no-clear";
-        assert_eq!(errors("tmux-copy-action = copy-pipe"), [invalid]);
+        assert_eq!(tmux("copy-action = \"copy-selection\"").tmux_copy_action, CopyAction::CopySelection);
+        assert_eq!(tmux("copy-action = \"copy-selection-no-clear\"").tmux_copy_action, CopyAction::CopySelectionNoClear);
+        let invalid = "invalid value \"copy-pipe\", valid values are: copy-pipe-and-cancel, copy-selection, copy-selection-no-clear";
+        assert_eq!(errors("[tmux]\ncopy-action = \"copy-pipe\""), [error("tmux.copy-action", invalid)]);
     }
 
     #[test]
-    fn keybinds_repeat_clear_and_reset() {
+    fn keybinds_add_clear_and_reset() {
         let press = |c: &Config, key: &str, mods| c.keybind.lookup(&press(ch(key), mods)).map(|b| b.binding);
         let ctrl_shift = M::CONTROL | M::SHIFT;
-        let c = ok("keybind = ctrl+shift+k=increase_font_size:2\nkeybind = ctrl+shift+c=unbind");
+        let c = ok("keybind = [\"ctrl+shift+k=increase_font_size:2\", \"ctrl+shift+c=unbind\"]");
         assert_eq!(press(&c, "K", ctrl_shift), Some(Binding::FontSize(FontSize::Increase(2.0))));
         assert_eq!(press(&c, "C", ctrl_shift), None);
         assert_eq!(press(&c, "V", ctrl_shift), Some(Binding::Paste { primary: false }));
-        let c = ok("keybind = clear\nkeybind = ctrl+shift+k=select_all");
+        let c = ok("keybind = [\"clear\", \"ctrl+shift+k=select_all\"]");
         assert_eq!(press(&c, "V", ctrl_shift), None);
         assert_eq!(press(&c, "K", ctrl_shift), Some(Binding::SelectAll));
-        assert_eq!(ok("keybind = clear\nkeybind =").keybind, Keybinds::default());
-    }
-
-    #[test]
-    fn config_files_load_after_the_file_that_names_them() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-config-files");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
-        write(
-            "config",
-            "config-file = sub/a\nfont-size = 14\nconfig-file = ?missing\nconfig-file = gone\nscrollback-lines = 111\n",
-        );
-        write("sub/a", "font-size = 15\nconfig-file = \"./b\"\nconfig-file = ../config\nconfig-file = ?\n");
-        write("sub/b", "scrollback-lines = 222\nbogus\n");
-        let mut loader = Loader::new(&fonts);
-        loader.load(&dir.join("config"));
-        assert_eq!((loader.config.font_size, loader.config.scrollback_lines), (15.0, 222));
-        let shown: Vec<String> = loader.diagnostics.iter().map(ToString::to_string).collect();
-        let dir = std::fs::canonicalize(dir).unwrap();
-        let dir = dir.display();
-        assert_eq!(
-            shown,
-            [
-                format!("error opening config-file {dir}/gone: No such file or directory (os error 2)"),
-                format!("{dir}/sub/b:2:bogus: unknown field"),
-                format!("config-file {dir}/config: cycle detected"),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_missing_file_is_no_error_and_an_unreadable_one_is() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-config-missing");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("config")).unwrap();
-        let mut loader = Loader::new(&fonts);
-        loader.load(&dir.join("absent"));
-        assert!(loader.diagnostics.is_empty());
-        loader.load(&dir.join("config"));
-        let error = format!("error reading config file {}/config: Is a directory (os error 21)", dir.display());
-        assert_eq!(loader.diagnostics.iter().map(ToString::to_string).collect::<Vec<_>>(), [error]);
+        assert_eq!(parse_as("json", br#"{"keybind": ["clear", null]}"#).0.keybind, Keybinds::default());
+        assert_eq!(errors("keybind = [\"ctrl+a=new_tab\"]"), [error("keybind[0]", "invalid value \"ctrl+a=new_tab\"")]);
     }
 
     /// A fresh directory under target/ for a test's files.
@@ -1379,65 +1501,86 @@ mod tests {
         std::fs::write(dir.join(name), text).unwrap();
     }
 
-    /// The configuration `dir/config` loads, with `dir/themes` for the
+    /// The configuration `dir/config.toml` loads, with `dir/themes` for the
     /// user's themes, for a light or `dark` desktop.
     fn load_dir(dir: &Path, dark: bool) -> (Config, Vec<String>) {
         let mut loader = Loader::new(&fonts);
-        loader.load(&dir.join("config"));
+        loader.load(&dir.join("config.toml"));
         loader.load_theme(&dir.join("themes"), dark);
         (loader.config, loader.diagnostics.iter().map(ToString::to_string).collect())
     }
 
+    // The files `config-file` names, in any of the formats, load after the
+    // file that names them, each once.
     #[test]
-    fn tab_bar_option() {
-        assert_eq!(ok("window-show-tab-bar = always").window_show_tab_bar, ShowTabBar::Always);
-        assert_eq!(ok("window-show-tab-bar = never").window_show_tab_bar, ShowTabBar::Never);
-        assert_eq!(
-            errors("window-show-tab-bar"),
-            ["/c/config:1:window-show-tab-bar: value required, valid values are: always, auto, never"]
+    fn config_files_load_after_the_file_that_names_them() {
+        let dir = test_dir("test-config-files");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        write(
+            &dir,
+            "config.toml",
+            "config-file = [\"sub/a.yaml\", \"?missing.toml\", \"gone.toml\", \"x.ini\"]\n\
+             [font]\nsize = 14\n[terminal]\nscrollback-lines = 111\n",
         );
-        assert_eq!(ok("").tab_bar_position, TabBarPosition::Top);
-        assert_eq!(ok("tab-bar-position = bottom").tab_bar_position, TabBarPosition::Bottom);
-        assert_eq!(ok("tab-bar-position = bottom\ntab-bar-position =").tab_bar_position, TabBarPosition::Top);
+        write(&dir, "sub/a.yaml", "font:\n  size: 15\nconfig-file: [\"./b.json\", \"../config.toml\", \"?\"]\n");
+        write(&dir, "sub/b.json", "{\"terminal\": {\"scrollback-lines\": 222}, \"bogus\": 1}");
+        write(&dir, "x.ini", "a = 1\n");
+        let (c, d) = load_dir(&dir, false);
+        assert_eq!((c.font_size, c.scrollback_lines), (15.0, 222));
+        let dir = dir.display();
         assert_eq!(
-            errors("tab-bar-position = left"),
-            ["/c/config:1:tab-bar-position: invalid value \"left\", valid values are: top, bottom"]
-        );
-    }
-
-    /// GTK's options and the settings of its title bar are gone with it.
-    #[test]
-    fn gtk_options_are_unknown() {
-        assert_eq!(
-            errors("gtk-titlebar = false\ngtk-custom-css = a.css\nwindow-titlebar-background = #000"),
+            d,
             [
-                "/c/config:1:gtk-titlebar: unknown field",
-                "/c/config:2:gtk-custom-css: unknown field",
-                "/c/config:3:window-titlebar-background: unknown field",
+                format!("error opening config-file {dir}/gone.toml: No such file or directory (os error 2)"),
+                format!("{dir}/x.ini: the file must end in .toml, .yaml, .yml, .json, .jsonc"),
+                format!("{dir}/sub/b.json: bogus: unknown field"),
+                format!("config-file {dir}/config.toml: cycle detected"),
             ]
         );
     }
 
     #[test]
+    fn tab_bar_settings() {
+        assert_eq!(ok("[tab-bar]\nshow = \"always\"").window_show_tab_bar, ShowTabBar::Always);
+        assert_eq!(ok("[tab-bar]\nshow = \"never\"").window_show_tab_bar, ShowTabBar::Never);
+        assert_eq!(ok("").tab_bar_position, TabBarPosition::Top);
+        assert_eq!(ok("[tab-bar]\nposition = \"bottom\"").tab_bar_position, TabBarPosition::Bottom);
+        assert_eq!(
+            errors("[tab-bar]\nposition = \"left\"\nshow = \"maybe\""),
+            [
+                error("tab-bar.position", "invalid value \"left\", valid values are: top, bottom"),
+                error("tab-bar.show", "invalid value \"maybe\", valid values are: always, auto, never"),
+            ]
+        );
+    }
+
+    /// GTK's options and the ghostty names of the options are unknown.
+    #[test]
+    fn other_names_are_unknown() {
+        assert_eq!(
+            errors("gtk-titlebar = false\nfont-size = 13\n[window]\ntitlebar-background = \"#000\""),
+            [error("gtk-titlebar", "unknown field"), error("font-size", "unknown field"), error("window.titlebar-background", "unknown field")]
+        );
+    }
+
+    #[test]
     fn window_colors_and_opacity() {
-        let c = ok("window-theme = ghostty\nbackground-opacity = 0.8\nbackground-opacity-cells\n\
-                    unfocused-split-opacity = 0.4");
+        let c = ok("[window]\ntheme = \"ghostty\"\nbackground-opacity = 0.8\nbackground-opacity-cells = true\n\
+                    [split]\nunfocused-opacity = 0.4");
         assert_eq!((c.window_theme, c.background_opacity), (WindowTheme::Ghostty, 0.8));
         assert!(c.background_opacity_cells);
         assert_eq!(c.unfocused_split_opacity, 0.4);
         let themes = [("auto", WindowTheme::Auto), ("light", WindowTheme::Light), ("dark", WindowTheme::Dark)];
         for (text, theme) in themes {
-            assert_eq!(ok(&format!("window-theme = {text}")).window_theme, theme);
+            assert_eq!(ok(&format!("[window]\ntheme = \"{text}\"")).window_theme, theme);
         }
-        assert_eq!(ok("background-opacity = 0\nunfocused-split-opacity = 1").background_opacity, 0.0);
-        assert_eq!(ok("background-opacity = 0.5\nbackground-opacity =").background_opacity, 1.0);
+        assert_eq!(ok("[window]\nbackground-opacity = 0\n[split]\nunfocused-opacity = 1").background_opacity, 0.0);
         assert_eq!(
-            errors("background-opacity = 1.5\nunfocused-split-opacity = 0.1\nbackground-opacity = NaN\nwindow-theme=X"),
+            errors("[window]\nbackground-opacity = 1.5\ntheme = \"X\"\n[split]\nunfocused-opacity = 0.1"),
             [
-                "/c/config:1:background-opacity: invalid value \"1.5\", it must be from 0 to 1",
-                "/c/config:2:unfocused-split-opacity: invalid value \"0.1\", it must be from 0.15 to 1",
-                "/c/config:3:background-opacity: invalid value \"NaN\", it must be from 0 to 1",
-                "/c/config:4:window-theme: invalid value \"X\", valid values are: auto, light, dark, ghostty",
+                error("window.background-opacity", "invalid value \"1.5\", it must be from 0 to 1"),
+                error("window.theme", "invalid value \"X\", valid values are: auto, light, dark, ghostty"),
+                error("split.unfocused-opacity", "invalid value \"0.1\", it must be from 0.15 to 1"),
             ]
         );
     }
@@ -1445,82 +1588,80 @@ mod tests {
     #[test]
     fn window_decoration_takes_booleans_but_not_server() {
         for (text, decoration) in [
-            ("window-decoration", Decoration::Auto),
-            ("window-decoration = true", Decoration::Auto),
-            ("window-decoration = false", Decoration::None),
-            ("window-decoration = client", Decoration::Client),
-            ("window-decoration = none\nwindow-decoration =", Decoration::Auto),
+            ("true", Decoration::Auto),
+            ("false", Decoration::None),
+            ("\"client\"", Decoration::Client),
+            ("\"none\"", Decoration::None),
         ] {
-            assert_eq!(ok(text).window_decoration, decoration, "{text}");
+            assert_eq!(ok(&format!("[window]\ndecoration = {text}")).window_decoration, decoration, "{text}");
         }
         assert_eq!(
-            errors("window-decoration = server\nwindow-decoration = ssd"),
-            [
-                concat!(
-                    "/c/config:1:window-decoration: invalid value \"server\", tapust cannot ask the compositor to ",
-                    "draw the decorations, valid values are: auto, client, none"
-                ),
-                "/c/config:2:window-decoration: invalid value \"ssd\", valid values are: auto, client, none",
-            ]
+            errors("[window]\ndecoration = \"server\""),
+            [error(
+                "window.decoration",
+                "invalid value \"server\", tapust cannot ask the compositor to draw the decorations, valid values are: auto, client, none"
+            )]
+        );
+        assert_eq!(
+            errors("[window]\ndecoration = \"ssd\""),
+            [error("window.decoration", "invalid value \"ssd\", valid values are: auto, client, none")]
         );
     }
 
     #[test]
     fn window_size_padding_subtitle_and_new_tabs() {
-        let c = ok("window-width = 100\nwindow-height = 0x20\nwindow-padding-x = 4\nwindow-padding-y = 1, 6\n\
-                    window-padding-balance = true\nwindow-padding-color = extend-always\n\
-                    window-subtitle = working-directory\nwindow-new-tab-position = end");
+        let c = ok("[window]\nwidth = 100\nheight = 0x20\npadding-x = 4\npadding-y = [1, 6]\npadding-balance = true\n\
+                    padding-color = \"extend-always\"\nsubtitle = \"working-directory\"\n\
+                    [tab-bar]\nnew-tab-position = \"end\"");
         assert_eq!((c.window_width, c.window_height), (100, 32));
         assert_eq!((c.window_padding_x, c.window_padding_y), ((4, 4), (1, 6)));
         assert_eq!(c.window_padding_balance, PaddingBalance::True);
         assert_eq!(c.window_padding_color, PaddingColor::ExtendAlways);
         assert_eq!((c.window_subtitle, c.window_new_tab_position), (Subtitle::WorkingDirectory, NewTabPosition::End));
-        assert_eq!(ok("window-padding-balance = equal").window_padding_balance, PaddingBalance::Equal);
-        assert_eq!(ok("window-width = 0\nwindow-height = 4").window_height, 4);
-        assert_eq!(ok("window-padding-x = 9\nwindow-padding-x =").window_padding_x, (2, 2));
+        assert_eq!(ok("[window]\npadding-balance = \"equal\"").window_padding_balance, PaddingBalance::Equal);
+        assert_eq!(ok("[window]\nwidth = 0\nheight = 4").window_height, 4);
         assert_eq!(
-            errors("window-width = 9\nwindow-height = 3\nwindow-padding-x = 1,x\nwindow-padding-y = -1\n\
-                    window-padding-color = extended\nwindow-new-tab-position = start"),
+            errors("[window]\nwidth = 9\nheight = 3\npadding-x = [1, \"x\"]\npadding-y = -1\npadding-color = \"extended\"\n\
+                    [tab-bar]\nnew-tab-position = \"start\"\n[cursor]\nstyle = [\"bar\"]"),
             [
-                "/c/config:1:window-width: invalid value \"9\", a window is at least 10 cells wide",
-                "/c/config:2:window-height: invalid value \"3\", a window is at least 4 cells high",
-                "/c/config:3:window-padding-x: invalid value \"1,x\"",
-                "/c/config:4:window-padding-y: invalid value \"-1\"",
-                concat!(
-                    "/c/config:5:window-padding-color: invalid value \"extended\", ",
-                    "valid values are: background, extend, extend-always"
-                ),
-                "/c/config:6:window-new-tab-position: invalid value \"start\", valid values are: current, end",
+                error("window.width", "invalid value \"9\", a window is at least 10 cells wide"),
+                error("window.height", "invalid value \"3\", a window is at least 4 cells high"),
+                error("window.padding-x", "invalid value \"1,x\""),
+                error("window.padding-y", "invalid value \"-1\""),
+                error("window.padding-color", "invalid value \"extended\", valid values are: background, extend, extend-always"),
+                error("tab-bar.new-tab-position", "invalid value \"start\", valid values are: current, end"),
+                error("cursor.style", "it must be one value"),
             ]
+        );
+        assert_eq!(
+            errors("[window]\npadding-x = [1, 2, 3]"),
+            [error("window.padding-x", "it must be a number, or two for both sides")]
         );
     }
 
     #[test]
-    fn themes_parse_as_a_name_or_a_light_and_dark_pair() {
+    fn themes_are_a_name_or_a_light_and_dark_pair() {
         let same = |name: &str| Some(Theme { light: name.to_owned(), dark: name.to_owned() });
-        assert_eq!(parse("theme = Tomorrow Night").0.theme, same("Tomorrow Night"));
-        assert_eq!(parse("theme = \"  Nord  \"").0.theme, same("Nord"));
-        assert_eq!(parse("theme = /t/x").0.theme, same("/t/x"));
+        assert_eq!(ok("theme = \"Tomorrow Night\"").theme, same("Tomorrow Night"));
+        assert_eq!(ok("theme = \"/t/x\"").theme, same("/t/x"));
+        // A colon is no pair: a Windows path has one.
+        assert_eq!(ok(r#"theme = 'C:\themes\x.toml'"#).theme, same(r"C:\themes\x.toml"));
         let home = home().unwrap().join("t").to_string_lossy().into_owned();
-        assert_eq!(parse("theme = ~/t").0.theme, same(&home));
+        assert_eq!(ok("theme = \"~/t\"").theme, same(&home));
         let pair = Theme { light: "Day".to_owned(), dark: "Night Owl".to_owned() };
         assert!(pair.conditional() && !Theme { light: "x".to_owned(), dark: "x".to_owned() }.conditional());
-        assert_eq!(parse("theme = dark : Night Owl,  light:Day ").0.theme, Some(pair));
-        assert_eq!(parse("theme = Nord\ntheme =").0.theme, None);
-        assert_eq!(
-            parse("theme = light:Day\ntheme = light:Day,dusk:Night\ntheme = Day=Night").1,
-            [
-                "/c/config:1:theme: invalid value \"light:Day\", a theme pair needs both light: and dark:",
-                "/c/config:2:theme: invalid value \"light:Day,dusk:Night\"",
-                "/c/config:3:theme: invalid value \"Day=Night\"",
-            ]
-        );
+        assert_eq!(ok("theme = { dark = \"Night Owl\", light = \"Day\" }").theme, Some(pair));
+        let pair_error = error("theme", "a theme pair is { light = NAME, dark = NAME }");
+        assert_eq!(errors("theme = { light = \"Day\" }"), std::slice::from_ref(&pair_error));
+        assert_eq!(errors("theme = { light = \"Day\", dusk = \"Night\" }"), [pair_error]);
+        assert_eq!(errors("theme = \"\""), [error("theme", "it must name a theme")]);
+        assert_eq!(errors("theme = 3"), [error("theme", "it must name a theme, or a light and a dark one")]);
     }
 
     #[test]
     fn a_bundled_theme_sets_its_colors() {
         let dir = test_dir("test-theme-bundled");
-        write(&dir, "config", "theme = Tomorrow Night\n");
+        write(&dir, "config.toml", "theme = \"Tomorrow Night\"\n");
         let (c, d) = load_dir(&dir, false);
         assert!(d.is_empty(), "{d:?}");
         let s = &c.scheme;
@@ -1537,28 +1678,28 @@ mod tests {
     #[test]
     fn the_users_themes_come_before_the_bundled_ones() {
         let dir = test_dir("test-theme-user");
-        let background = |dir: &Path, config: &str| {
-            write(dir, "config", config);
+        let background = |dir: &Path, theme: &str| {
+            write(dir, "config.toml", &format!("theme = \"{theme}\"\n"));
             let (c, d) = load_dir(dir, false);
             assert!(d.is_empty(), "{d:?}");
             c.scheme.background
         };
         write(&dir, "themes/Tomorrow Night.yml", "background: \"#000001\"\n");
-        assert_eq!(background(&dir, "theme = Tomorrow Night\n"), rgb(0x000001));
+        assert_eq!(background(&dir, "Tomorrow Night"), rgb(0x000001));
         write(&dir, "themes/Tomorrow Night.yaml", "background: \"#000002\"\n");
-        assert_eq!(background(&dir, "theme = Tomorrow Night\n"), rgb(0x000002));
+        assert_eq!(background(&dir, "Tomorrow Night"), rgb(0x000002));
         write(&dir, "themes/Tomorrow Night.toml", "background = \"#000003\"\n");
-        assert_eq!(background(&dir, "theme = Tomorrow Night\n"), rgb(0x000003));
-        assert_eq!(background(&dir, "theme = Tomorrow Night.yml\n"), rgb(0x000001));
+        assert_eq!(background(&dir, "Tomorrow Night"), rgb(0x000003));
+        assert_eq!(background(&dir, "Tomorrow Night.yml"), rgb(0x000001));
         write(&dir, "elsewhere.json", "{\"background\": \"#000004\"}");
-        assert_eq!(background(&dir, &format!("theme = {}/elsewhere.json\n", dir.display())), rgb(0x000004));
+        assert_eq!(background(&dir, &format!("{}/elsewhere.json", dir.display())), rgb(0x000004));
     }
 
     #[test]
     fn a_theme_pair_takes_the_desktops_side() {
         let dir = test_dir("test-theme-pair");
         write(&dir, "themes/Mine.jsonc", "{\n  // mine\n  \"background\": \"#000003\",\n}\n");
-        write(&dir, "config", "theme = light:Mine,dark:Tomorrow Night\n");
+        write(&dir, "config.toml", "theme = { light = \"Mine\", dark = \"Tomorrow Night\" }\n");
         assert_eq!(load_dir(&dir, false).0.scheme.background, rgb(0x000003));
         let (c, d) = load_dir(&dir, true);
         assert!(d.is_empty(), "{d:?}");
@@ -1569,10 +1710,10 @@ mod tests {
     #[test]
     fn theme_errors() {
         let dir = test_dir("test-theme-errors");
-        write(&dir, "config", "font-size = 13\ntheme = Nope\ntheme = Missing\n");
+        write(&dir, "config.toml", "theme = \"Missing\"\n[font]\nsize = 13\n");
         let (c, d) = load_dir(&dir, false);
-        let (config, themes) = (dir.join("config"), dir.join("themes"));
-        let at = format!("{}:3:theme: theme \"Missing\" not found", config.display());
+        let (config, themes) = (dir.join("config.toml"), dir.join("themes"));
+        let at = format!("{}: theme: theme \"Missing\" not found", config.display());
         assert_eq!(
             d,
             [
@@ -1581,19 +1722,19 @@ mod tests {
             ]
         );
         assert_eq!((c.font_size, c.scheme), (13.0, Scheme::default()));
-        write(&dir, "config", "theme = sub/Nope\n");
+        write(&dir, "config.toml", "theme = \"sub/Nope\"\n");
         let separator = "theme: theme \"sub/Nope\" cannot include path separators unless it is an absolute path";
-        assert_eq!(load_dir(&dir, false).1, [format!("{}:1:{separator}", config.display())]);
-        write(&dir, "config", &format!("theme = {}/none.toml\n", dir.display()));
-        let absent = format!("{}:1:theme: failed to load theme from the path", config.display());
+        assert_eq!(load_dir(&dir, false).1, [format!("{}: {separator}", config.display())]);
+        write(&dir, "config.toml", &format!("theme = \"{}/none.toml\"\n", dir.display()));
+        let absent = format!("{}: theme: failed to load theme from the path", config.display());
         assert_eq!(load_dir(&dir, false).1, [format!("{absent} \"{}/none.toml\"", dir.display())]);
-        write(&dir, "config", &format!("theme = {}/none\n", dir.display()));
+        write(&dir, "config.toml", &format!("theme = \"{}/none\"\n", dir.display()));
         let not_theme = format!("theme \"{}/none\" is not a theme file, which ends in .toml", dir.display());
-        assert_eq!(load_dir(&dir, false).1, [format!("{}:1:theme: {not_theme}, .yaml, .yml, .json, .jsonc", config.display())]);
+        assert_eq!(load_dir(&dir, false).1, [format!("{}: theme: {not_theme}, .yaml, .yml, .json, .jsonc", config.display())]);
         // A theme file's own errors name it, its line and its column, and
         // leave tapust's colors.
         write(&dir, "themes/Bad.toml", "background = \"#010101\"\n[ui]\naccent = \"nope\"\n");
-        write(&dir, "config", "theme = Bad\n");
+        write(&dir, "config.toml", "theme = \"Bad\"\n");
         let (c, d) = load_dir(&dir, false);
         assert_eq!(d, [format!("{}:3:10: invalid color \"nope\"", themes.join("Bad.toml").display())]);
         assert_eq!(c.scheme, Scheme::default());

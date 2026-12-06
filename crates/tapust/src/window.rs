@@ -1104,7 +1104,7 @@ impl Window {
     /// What a new pane made from `parent` (by splitting it, with `split`)
     /// starts, the profile that is, and whether it waits for its profile to
     /// be chosen: `-e`'s program, the profile the palette chose, with
-    /// split-inherit-profile the profile of the pane split, else as the
+    /// split.inherit-profile the profile of the pane split, else as the
     /// profiles say (the default for a restored pane), else the configured
     /// command.
     fn start_of(&self, parent: Option<PaneId>, restored: bool, split: bool) -> (Option<Program>, Option<Profile>, bool) {
@@ -3712,10 +3712,14 @@ mod tests {
         #[ignore = "run in a headless sway by an_open_profile_list_shows_the_profiles_found_again"]
         fn profiles_found_in_sway() {
             let mut tapust = Tapust::start(COMMAND, None);
-            let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory")).join("tapust/config");
+            let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory")).join("tapust/config.toml");
             let first = std::fs::read_to_string(&config).expect("the configuration");
-            let profile = |name: &str| format!("profile = {name} = exec sleep 60\n");
-            std::fs::write(&config, format!("{first}{}{}", profile("One"), profile("Two"))).expect("the configuration");
+            let profiles = |names: &[&str]| {
+                let list: Vec<String> =
+                    names.iter().map(|name| format!("{{ name = \"{name}\", command = \"exec sleep 60\" }}")).collect();
+                format!("{first}[profiles]\nlist = [{}]\n", list.join(", "))
+            };
+            std::fs::write(&config, profiles(&["One", "Two"])).expect("the configuration");
             tapust.app().reload_config();
             let win = first_window(&tapust);
             win.command(Command::NewWindow { cwd_of_active: false, at: NewAt::AfterLast });
@@ -3733,7 +3737,7 @@ mod tests {
             }
             assert_eq!(titles(&win), (vec!["One".to_owned(), "Two".to_owned()], "Two".to_owned()));
             // A profile appears before the others, as a newly installed program's would.
-            std::fs::write(&config, format!("{first}{}{}{}", profile("Zero"), profile("One"), profile("Two"))).expect("the configuration");
+            std::fs::write(&config, profiles(&["Zero", "One", "Two"])).expect("the configuration");
             tapust.app().reload_config();
             win.profiles_found();
             assert_eq!(titles(&win), (vec!["Zero".to_owned(), "One".to_owned(), "Two".to_owned()], "Two".to_owned()));
@@ -3747,7 +3751,7 @@ mod tests {
             assert_eq!(started.as_deref(), Some("Two"));
         }
 
-        /// With tab-bar-position = bottom, the panes start at the top,
+        /// With tab-bar.position = "bottom", the panes start at the top,
         /// the tab bar is under them, and a click on its first tab selects it.
         #[test]
         #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
@@ -3759,9 +3763,9 @@ mod tests {
         #[ignore = "run in a headless sway by a_tab_bar_at_the_bottom_is_under_the_panes"]
         fn bottom_tab_bar_in_sway() {
             let mut tapust = Tapust::start(COMMAND, None);
-            let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory")).join("tapust/config");
+            let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory")).join("tapust/config.toml");
             let text = std::fs::read_to_string(&config).expect("the configuration");
-            std::fs::write(&config, format!("{text}tab-bar-position = bottom\n")).expect("the configuration");
+            std::fs::write(&config, format!("{text}[tab-bar]\nposition = \"bottom\"\n")).expect("the configuration");
             tapust.app().reload_config();
             let win = first_window(&tapust);
             let first = win.state.borrow().session.active_pane();

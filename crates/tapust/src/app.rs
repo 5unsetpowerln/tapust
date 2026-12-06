@@ -558,7 +558,11 @@ fn mode_keys(config: &Config) -> ModeKeys {
 }
 
 /// The header of a configuration file Open Configuration makes.
-const CONFIG_HEADER: &str = "# tapust configuration, in ghostty's syntax: one `key = value` per line.
+const CONFIG_HEADER: &str = "# tapust configuration, in TOML: tables of settings, such as
+#
+#   [font]
+#   size = 13
+#
 # Reload Configuration (in the menu or the command palette) applies changes.
 ";
 

@@ -110,7 +110,10 @@ impl Tapust {
     pub fn start(command: &str, layout: Option<Layout>) -> Tapust {
         let config_home = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory"));
         std::fs::create_dir_all(config_home.join("tapust")).expect("the configuration directory");
-        std::fs::write(config_home.join("tapust/config"), format!("command = {command}\n")).expect("the configuration");
+        // A JSON string is also a TOML basic string.
+        let command = serde_json::to_string(command).expect("a JSON string");
+        let config = format!("[terminal]\ncommand = {command}\n");
+        std::fs::write(config_home.join("tapust/config.toml"), config).expect("the configuration");
         font::warm_up();
         // libtest runs the test on a thread of its own.
         let event_loop = EventLoop::<Call>::with_user_event().with_any_thread(true).build().expect("winit's loop");
