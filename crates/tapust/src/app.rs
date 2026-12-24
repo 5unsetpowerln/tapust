@@ -103,9 +103,7 @@ impl App {
             }
         });
         // Listening before the first pane starts, which gets the socket.
-        let weak = Rc::downgrade(&app);
-        let save = move |path: &Path| weak.upgrade().ok_or("tapust is ending")?.layout().write(path);
-        if let Err(err) = control::listen(save) {
+        if let Err(err) = control::listen(Control(Rc::downgrade(&app))) {
             eprintln!("tapust: {err}");
         }
         match layout {
@@ -531,6 +529,33 @@ pub fn profiles_found() {
         for window in app.windows() {
             window.profiles_found();
         }
+    }
+}
+
+/// tapust's answers to the requests of its control socket.
+struct Control(Weak<App>);
+
+impl control::Host for Control {
+    fn save_layout(&self, path: &Path) -> Result<(), String> {
+        self.0.upgrade().ok_or("tapust is ending")?.layout().write(path)
+    }
+
+    #[cfg(unix)]
+    fn panes(&self) -> Vec<control::PaneInfo> {
+        let windows = self.0.upgrade().map(|app| app.windows()).unwrap_or_default();
+        windows.iter().flat_map(|window| window.handoff_panes()).collect()
+    }
+
+    #[cfg(unix)]
+    fn give(&self, pid: u32) -> Result<crate::pty::Handoff, String> {
+        let windows = self.0.upgrade().ok_or("tapust is ending")?.windows();
+        windows.iter().find_map(|window| window.give_pane(pid)).unwrap_or_else(|| Err(format!("no pane runs {pid}")))
+    }
+
+    #[cfg(unix)]
+    fn settle(&self, pid: u32, taken: bool) {
+        let windows = self.0.upgrade().map(|app| app.windows()).unwrap_or_default();
+        let _ = windows.iter().any(|window| window.settle_pane(pid, taken));
     }
 }
 

@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::ffi::{CStr, OsStr};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -215,11 +215,6 @@ impl Pty {
             Process::Adopted { pid, .. } => *pid as u32,
         }
     }
-
-    /// The master, for another holder to get a copy of.
-    pub fn master(&self) -> BorrowedFd<'_> {
-        self.master.as_fd()
-    }
 }
 
 impl Drop for Pty {
@@ -318,7 +313,6 @@ impl<T: Feed> PaneIo<T> {
 }
 
 /// Handing the PTY over to another holder.
-#[cfg_attr(not(test), expect(dead_code, reason = "panes are handed over through the control socket"))]
 impl<T: Feed> PaneIo<T> {
     /// Stops the I/O thread once the output it read is in the terminal: the
     /// PTY keeps the rest for whoever reads it next.
@@ -339,7 +333,32 @@ impl<T: Feed> PaneIo<T> {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "panes are handed over through the control socket"))]
+/// What the next holder of a pane needs to go on with it.
+pub struct Handoff {
+    /// A copy of the PTY's master.
+    pub master: OwnedFd,
+    /// The size of the terminal, which its state is for.
+    pub cols: u16,
+    pub rows: u16,
+    /// The input not written to the PTY yet.
+    pub pending: Vec<u8>,
+    /// The terminal's state, as `Terminal::replay` writes it.
+    pub replay: Vec<u8>,
+}
+
+impl PaneIo<term::Terminal> {
+    /// Stops the I/O for another holder, with what that needs to go on:
+    /// `release` lets the pane go once it took them, `resume` goes on.
+    pub fn hand_over(&mut self) -> io::Result<Handoff> {
+        let master = self.pty.master.try_clone()?;
+        self.pause();
+        let term = self.shared.term.lock();
+        let (cols, rows, replay) = (term.cols(), term.rows(), term.replay());
+        drop(term);
+        Ok(Handoff { master, cols, rows, pending: self.shared.pending_input(), replay })
+    }
+}
+
 impl<T> Shared<T> {
     /// The input not written to the PTY yet, for the next holder to write.
     pub fn pending_input(&self) -> Vec<u8> {
@@ -575,7 +594,7 @@ mod tests {
         drop(term);
         io.pause();
         let pid = io.pty.pid();
-        let master = io.pty.master().try_clone_to_owned().unwrap();
+        let master = io.pty.master.try_clone().unwrap();
         let pending = io.shared.pending_input();
         let first = String::from_utf8(std::mem::take(&mut io.shared.term.lock().0)).unwrap();
         let pidfd = io.pty.pidfd().unwrap();
@@ -602,7 +621,7 @@ mod tests {
         let (mut io, rx) = start("echo ready; read x");
         wait_for(&io, &rx, |out, _| out.ends_with(b"ready\r\n"));
         io.pause();
-        let master = io.pty.master().try_clone_to_owned().unwrap();
+        let master = io.pty.master.try_clone().unwrap();
         let spare = master.try_clone().unwrap();
         let pidfd = io.pty.pidfd().unwrap();
         io.release();

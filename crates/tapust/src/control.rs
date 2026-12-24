@@ -1,10 +1,23 @@
-//! Requests from programs in the panes to the tapust running them, over a
-//! Unix socket (on Windows, a named pipe) whose path the panes get in
-//! TAPUST_SOCKET: `tapust --save-layout FILE` asks it to write its layout
-//! there.
+//! Requests to the tapust running the panes, over a Unix socket (on
+//! Windows, a named pipe) whose path the panes get in TAPUST_SOCKET:
+//! `tapust --save-layout FILE` asks it to write its layout there. On Unix
+//! the socket is $XDG_RUNTIME_DIR/tapust/PID.sock, where the user's other
+//! processes find it too: it lists tapust's panes and hands one over to
+//! another process, which goes on with its program.
 //!
-//! A request is one line, `save-layout PATH` with an absolute path escaped
-//! as in the layout file; the reply is `ok` or `error REASON`.
+//! A request is one line:
+//!
+//! - `save-layout PATH`, with an absolute path escaped as in the layout
+//!   file, is answered `ok` or `error REASON`.
+//! - `list` is answered `ok`, then a line `PID COLS ROWS NAME TITLE` for
+//!   each pane, the name and title escaped as the path is and the name's
+//!   spaces as `%20`.
+//! - `give PID` is answered `ok COLS ROWS PENDING REPLAY`, sent with a copy
+//!   of the PTY master of the pane running PID, then the PENDING bytes of
+//!   input not written to the PTY yet and the REPLAY bytes of the
+//!   terminal's state. The pane stops until the client sends `taken`: then
+//!   it goes without hanging up its program, and `ok` is the answer.
+//!   Without `taken`, the pane goes on.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -12,9 +25,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+#[cfg(unix)]
+use crate::pty::Handoff;
 use crate::{layout, mainloop};
 
-pub use sys::{listen, remove};
+pub use sys::remove;
 
 /// The variable that gives the panes the socket.
 pub const ENV: &str = "TAPUST_SOCKET";
@@ -26,50 +41,166 @@ pub fn path() -> Option<&'static Path> {
     PATH.get().map(PathBuf::as_path)
 }
 
-type Save = Box<dyn Fn(&Path) -> Result<(), String>>;
-
-thread_local! {
-    /// What writes the layout, on the main thread.
-    static SAVE: RefCell<Option<Save>> = const { RefCell::new(None) };
+/// What the requests ask of the process that listens.
+pub trait Host {
+    /// Writes the layout to `path`.
+    fn save_layout(&self, path: &Path) -> Result<(), String>;
+    /// The panes whose programs run.
+    #[cfg(unix)]
+    fn panes(&self) -> Vec<PaneInfo>;
+    /// Stops the pane running `pid` for another process.
+    #[cfg(unix)]
+    fn give(&self, pid: u32) -> Result<Handoff, String>;
+    /// Ends the handoff of the pane running `pid`: taken, the pane goes
+    /// without hanging up its program; else it goes on.
+    #[cfg(unix)]
+    fn settle(&self, pid: u32, taken: bool);
 }
 
-/// Saves to `path` on the main thread, which has the windows.
-fn on_main_thread(path: &Path) -> Result<(), String> {
+/// A pane as `list` gives it.
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneInfo {
+    /// Its program's process, which names the pane wherever it goes.
+    pub pid: u32,
+    pub cols: u16,
+    pub rows: u16,
+    /// The name of the program in the foreground.
+    pub name: String,
+    pub title: String,
+}
+
+#[cfg(unix)]
+impl PaneInfo {
+    /// The pane's line in the answer to `list`.
+    fn line(&self) -> Vec<u8> {
+        let mut line = format!("{} {} {} ", self.pid, self.cols, self.rows).into_bytes();
+        let mut name = Vec::new();
+        layout::encode(self.name.as_bytes(), &mut name);
+        for b in name {
+            match b {
+                b' ' => line.extend_from_slice(b"%20"),
+                b => line.push(b),
+            }
+        }
+        line.push(b' ');
+        layout::encode(self.title.as_bytes(), &mut line);
+        line.push(b'\n');
+        line
+    }
+}
+
+thread_local! {
+    /// What answers the requests on the main thread.
+    static MAIN: RefCell<Option<Box<dyn Host>>> = const { RefCell::new(None) };
+}
+
+/// Listens for requests on a thread of its own, which has `host` answer
+/// them on the main thread, where the windows are.
+pub fn listen(host: impl Host + 'static) -> Result<(), String> {
+    MAIN.with_borrow_mut(|main| *main = Some(Box::new(host)));
+    sys::listen(MainThread)
+}
+
+/// Has the main thread's host answer, waiting 10 s for it.
+fn on_main_thread<R: Send + 'static>(
+    ask: impl FnOnce(&dyn Host) -> Result<R, String> + Send + 'static,
+) -> Result<R, String> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    let path = path.to_owned();
     mainloop::call(move || {
-        let saved = SAVE.with_borrow(|save| match save {
-            Some(save) => save(&path),
+        let answer = MAIN.with_borrow(|main| match main {
+            Some(host) => ask(host.as_ref()),
             None => Err("tapust is ending".to_owned()),
         });
-        let _ = sender.send(saved);
+        let _ = sender.send(answer);
     });
     receiver.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| Err("tapust did not answer".to_owned()))
 }
 
-/// Reads one request from `stream` and writes the reply; `save` writes the
-/// layout to the path it names.
-fn serve(stream: impl Read + Write, save: impl FnOnce(&Path) -> Result<(), String>) {
-    let mut reader = BufReader::new(stream);
+/// The main thread's host, asked from the socket's threads.
+struct MainThread;
+
+impl Host for MainThread {
+    fn save_layout(&self, path: &Path) -> Result<(), String> {
+        let path = path.to_owned();
+        on_main_thread(move |host| host.save_layout(&path))
+    }
+
+    #[cfg(unix)]
+    fn panes(&self) -> Vec<PaneInfo> {
+        on_main_thread(|host| Ok(host.panes())).unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    fn give(&self, pid: u32) -> Result<Handoff, String> {
+        let given = on_main_thread(move |host| host.give(pid));
+        if given.is_err() {
+            // A pane the main thread stopped after the wait goes on.
+            self.settle(pid, false);
+        }
+        given
+    }
+
+    #[cfg(unix)]
+    fn settle(&self, pid: u32, taken: bool) {
+        let _ = on_main_thread(move |host| {
+            host.settle(pid, taken);
+            Ok(())
+        });
+    }
+}
+
+/// What a request asks.
+#[derive(Debug, PartialEq, Eq)]
+enum Request {
+    SaveLayout(PathBuf),
+    #[cfg(unix)]
+    List,
+    #[cfg(unix)]
+    Give(u32),
+}
+
+fn parse_request(line: &[u8]) -> Option<Request> {
+    let line = line.strip_suffix(b"\n")?;
+    if let Some(path) = line.strip_prefix(b"save-layout ") {
+        let path = layout::path_from_bytes(layout::decode(path)?)?;
+        return path.is_absolute().then_some(Request::SaveLayout(path));
+    }
+    #[cfg(unix)]
+    if line == b"list" {
+        return Some(Request::List);
+    }
+    #[cfg(unix)]
+    if let Some(pid) = line.strip_prefix(b"give ") {
+        return std::str::from_utf8(pid).ok()?.parse().ok().map(Request::Give);
+    }
+    None
+}
+
+/// Reads one request from `stream` and answers it with `host`.
+fn serve(stream: &sys::Stream, host: &dyn Host) {
     let mut line = Vec::new();
-    let reply = match reader.read_until(b'\n', &mut line) {
-        Ok(_) => match parse_request(&line) {
-            Some(path) => save(&path),
-            None => Err("unknown request".to_owned()),
-        },
+    let request = match BufReader::new(stream).read_until(b'\n', &mut line) {
+        Ok(_) => parse_request(&line).ok_or_else(|| "unknown request".to_owned()),
         Err(err) => Err(err.to_string()),
     };
+    match request {
+        Ok(Request::SaveLayout(path)) => answer(stream, host.save_layout(&path)),
+        #[cfg(unix)]
+        Ok(Request::List) => sys::list(stream, host),
+        #[cfg(unix)]
+        Ok(Request::Give(pid)) => sys::give(stream, host, pid),
+        Err(err) => answer(stream, Err(err)),
+    }
+}
+
+/// Writes `ok` or `error REASON`.
+fn answer(mut stream: &sys::Stream, reply: Result<(), String>) {
     let reply = match reply {
         Ok(()) => "ok\n".to_owned(),
         Err(err) => format!("error {}\n", err.replace('\n', " ")),
     };
-    let _ = reader.get_mut().write_all(reply.as_bytes());
-}
-
-fn parse_request(line: &[u8]) -> Option<PathBuf> {
-    let path = line.strip_suffix(b"\n")?.strip_prefix(b"save-layout ")?;
-    let path = layout::path_from_bytes(layout::decode(path)?)?;
-    path.is_absolute().then_some(path)
+    let _ = stream.write_all(reply.as_bytes());
 }
 
 /// Asks the tapust running this pane to write its layout to `file`.
@@ -97,40 +228,206 @@ fn request(mut stream: impl Read + Write, file: &Path) -> Result<(), Result<Stri
     }
 }
 
+/// What a process that takes a pane over asks of the pane's holder.
+#[cfg(unix)]
+#[cfg_attr(not(test), expect(dead_code, reason = "tapust take is the client"))]
+pub mod client {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+
+    use super::{Handoff, PaneInfo, sys};
+    use crate::layout;
+
+    /// The panes the process at `socket` holds.
+    pub fn panes(socket: &Path) -> Result<Vec<PaneInfo>, String> {
+        let fail = |err: std::io::Error| format!("cannot ask {}: {err}", socket.display());
+        let mut stream = sys::connect(socket).map_err(fail)?;
+        stream.write_all(b"list\n").map_err(fail)?;
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        reader.read_until(b'\n', &mut line).map_err(fail)?;
+        if line != b"ok\n" {
+            return Err(refusal(&line));
+        }
+        let mut panes = Vec::new();
+        for line in reader.split(b'\n') {
+            let line = line.map_err(fail)?;
+            let answered = || format!("{} answered {:?}", socket.display(), String::from_utf8_lossy(&line));
+            panes.push(parse_pane(&line).ok_or_else(answered)?);
+        }
+        Ok(panes)
+    }
+
+    /// A pane's line in the answer to `list`.
+    fn parse_pane(line: &[u8]) -> Option<PaneInfo> {
+        fn number<T: std::str::FromStr>(field: Option<&[u8]>) -> Option<T> {
+            std::str::from_utf8(field?).ok()?.parse().ok()
+        }
+        fn text(field: Option<&[u8]>) -> Option<String> {
+            String::from_utf8(layout::decode(field?)?).ok()
+        }
+        let mut fields = line.splitn(5, |&b| b == b' ');
+        Some(PaneInfo {
+            pid: number(fields.next())?,
+            cols: number(fields.next())?,
+            rows: number(fields.next())?,
+            name: text(fields.next())?,
+            title: text(fields.next())?,
+        })
+    }
+
+    /// A pane its holder stopped for this process, until `confirm` takes it;
+    /// dropped, it goes on with its holder.
+    pub struct Taking {
+        pub handoff: Handoff,
+        stream: UnixStream,
+    }
+
+    /// Asks the process at `socket` for its pane running `pid`.
+    pub fn take(socket: &Path, pid: u32) -> Result<Taking, String> {
+        let fail = |err: std::io::Error| format!("cannot take {pid} from {}: {err}", socket.display());
+        let mut stream = sys::connect(socket).map_err(fail)?;
+        stream.write_all(format!("give {pid}\n").as_bytes()).map_err(fail)?;
+        let (first, master) = recv_with_fd(&stream).map_err(fail)?;
+        let mut reader = BufReader::new(std::io::Cursor::new(first).chain(&stream));
+        let mut line = Vec::new();
+        reader.read_until(b'\n', &mut line).map_err(fail)?;
+        let header = std::str::from_utf8(&line).ok().and_then(|l| l.strip_suffix('\n')?.strip_prefix("ok "));
+        let Some(header) = header else { return Err(refusal(&line)) };
+        let mut fields = header.split(' ').map(str::parse::<usize>);
+        let mut next = || fields.next().and_then(Result::ok);
+        let (Some(cols), Some(rows), Some(pending), Some(replay)) = (next(), next(), next(), next()) else {
+            return Err(format!("{} answered {header:?}", socket.display()));
+        };
+        let master = master.ok_or_else(|| format!("{} sent no PTY", socket.display()))?;
+        let mut bytes = vec![0; pending + replay];
+        reader.read_exact(&mut bytes).map_err(fail)?;
+        drop(reader);
+        let replay = bytes.split_off(pending);
+        let size = |n: usize| u16::try_from(n).map_err(|_| format!("{} answered {header:?}", socket.display()));
+        let handoff = Handoff { master, cols: size(cols)?, rows: size(rows)?, pending: bytes, replay };
+        Ok(Taking { handoff, stream })
+    }
+
+    impl Taking {
+        /// Has the holder let the pane go, and gives it once it did.
+        pub fn confirm(self) -> Result<Handoff, String> {
+            let Taking { handoff, mut stream } = self;
+            let fail = |err: std::io::Error| format!("the pane's holder did not let it go: {err}");
+            stream.write_all(b"taken\n").map_err(fail)?;
+            let mut line = Vec::new();
+            BufReader::new(&stream).read_until(b'\n', &mut line).map_err(fail)?;
+            match line == b"ok\n" {
+                true => Ok(handoff),
+                false => Err("the pane's holder went on with it".to_owned()),
+            }
+        }
+    }
+
+    /// The reason in an `error REASON` answer.
+    fn refusal(line: &[u8]) -> String {
+        let line = String::from_utf8_lossy(line);
+        line.trim_end_matches('\n').strip_prefix("error ").unwrap_or("no answer").to_owned()
+    }
+
+    /// Reads what came first, with the fd sent with it.
+    fn recv_with_fd(stream: &UnixStream) -> std::io::Result<(Vec<u8>, Option<OwnedFd>)> {
+        let mut buf = vec![0u8; 1 << 16];
+        // u64s for the alignment of the control message's header.
+        let mut control = [0u64; 4];
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        // SAFETY: a message of zeros is empty; its buffers are set below.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = size_of_val(&control) as _;
+        let n = loop {
+            // SAFETY: the message points at live buffers of the sizes it gives.
+            let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            if n >= 0 {
+                break n as usize;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        };
+        buf.truncate(n);
+        let mut fd = None;
+        // SAFETY: the headers the kernel wrote in the control buffer, and
+        // the fds they carry, which this process now owns.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let raw = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>());
+                    fd = Some(OwnedFd::from_raw_fd(raw));
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        Ok((buf, fd))
+    }
+}
+
 #[cfg(unix)]
 mod sys {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{PATH, SAVE, on_main_thread, path, serve};
+    use super::{Handoff, Host, PATH, answer, path, serve};
 
-    /// Listens at $XDG_RUNTIME_DIR/tapust/PID.sock on a thread of its own,
-    /// which has each request saved on the main thread; `save` writes the
-    /// layout to a path.
-    pub fn listen(save: impl Fn(&Path) -> Result<(), String> + 'static) -> Result<(), String> {
+    pub type Stream = UnixStream;
+
+    /// How long a client may take to send its request.
+    const REQUEST: Duration = Duration::from_secs(1);
+    /// How long a pane given waits for its taker, and the taker for answers.
+    const TAKING: Duration = Duration::from_secs(10);
+
+    /// $XDG_RUNTIME_DIR/tapust, where each process has its socket.
+    fn dir() -> Result<PathBuf, String> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
-        let dir = Path::new(&runtime).join("tapust");
+        Ok(Path::new(&runtime).join("tapust"))
+    }
+
+    /// Listens at $XDG_RUNTIME_DIR/tapust/PID.sock.
+    pub fn listen(host: impl Host + Send + Sync + 'static) -> Result<(), String> {
+        let dir = dir()?;
         let path = dir.join(format!("{}.sock", std::process::id()));
         let fail = |err: std::io::Error| format!("cannot listen at {}: {err}", path.display());
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(fail)?;
         // One left by an earlier process with this id.
         let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).map_err(fail)?;
-        SAVE.with_borrow_mut(|s| *s = Some(Box::new(save)));
+        bind(&path, host).map_err(fail)?;
+        let _ = PATH.set(path);
+        Ok(())
+    }
+
+    /// Answers the clients of a socket at `path` with `host`, each on a
+    /// thread of its own: a pane given waits for its taker without keeping
+    /// the others waiting.
+    pub(super) fn bind(path: &Path, host: impl Host + Send + Sync + 'static) -> std::io::Result<()> {
+        let listener = UnixListener::bind(path)?;
+        let host = Arc::new(host);
         let accept = move || {
             for stream in listener.incoming().flatten() {
-                // A client that does not send its request within a second is
-                // dropped, so that the next one is served.
-                let timeout = Some(Duration::from_secs(1));
-                let _ = stream.set_read_timeout(timeout);
-                let _ = stream.set_write_timeout(timeout);
-                serve(&stream, on_main_thread);
+                // A client that does not send its request within a second is dropped.
+                let _ = stream.set_read_timeout(Some(REQUEST));
+                let _ = stream.set_write_timeout(Some(TAKING));
+                let host = host.clone();
+                let client = std::thread::Builder::new().name("control-client".into());
+                let _ = client.spawn(move || serve(&stream, &*host));
             }
         };
-        std::thread::Builder::new().name("control".into()).spawn(accept).map_err(fail)?;
-        let _ = PATH.set(path);
+        std::thread::Builder::new().name("control".into()).spawn(accept)?;
         Ok(())
     }
 
@@ -143,8 +440,79 @@ mod sys {
 
     pub(super) fn connect(socket: &Path) -> std::io::Result<UnixStream> {
         let stream = UnixStream::connect(socket)?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_read_timeout(Some(TAKING))?;
         Ok(stream)
+    }
+
+    /// Answers `list` with the panes of `host`.
+    pub(super) fn list(mut stream: &UnixStream, host: &dyn Host) {
+        let mut out = b"ok\n".to_vec();
+        for pane in host.panes() {
+            out.extend(pane.line());
+        }
+        let _ = stream.write_all(&out);
+    }
+
+    /// Answers `give PID`: the pane's PTY master and state, then `ok` once
+    /// the client took them and the pane went.
+    pub(super) fn give(stream: &UnixStream, host: &dyn Host, pid: u32) {
+        let Handoff { master, cols, rows, pending, replay } = match host.give(pid) {
+            Ok(handoff) => handoff,
+            Err(err) => return answer(stream, Err(err)),
+        };
+        let header = format!("ok {cols} {rows} {} {}\n", pending.len(), replay.len());
+        let sent = send_with_fd(stream, header.as_bytes(), master.as_fd()).and_then(|()| {
+            let mut writer = stream;
+            writer.write_all(&pending)?;
+            writer.write_all(&replay)
+        });
+        // The client has a copy of its own.
+        drop(master);
+        let taken = sent.is_ok() && {
+            let _ = stream.set_read_timeout(Some(TAKING));
+            let mut line = Vec::new();
+            BufReader::new(stream).read_until(b'\n', &mut line).is_ok() && line == b"taken\n"
+        };
+        host.settle(pid, taken);
+        if taken {
+            answer(stream, Ok(()));
+        }
+    }
+
+    /// Sends `bytes` with a copy of `fd`.
+    fn send_with_fd(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> std::io::Result<()> {
+        // u64s for the alignment of the control message's header.
+        let mut control = [0u64; 4];
+        let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut libc::c_void, iov_len: bytes.len() };
+        // SAFETY: a message of zeros is empty; its buffers are set below.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        // SAFETY: CMSG_SPACE and CMSG_LEN only compute sizes, and the control
+        // buffer has room for the header and one fd.
+        unsafe {
+            msg.msg_controllen = libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) as _;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>(), fd.as_raw_fd());
+        }
+        let sent = loop {
+            // SAFETY: the message points at live buffers of the sizes it gives.
+            let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
+            if sent >= 0 {
+                break sent as usize;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        };
+        // What the socket did not take at once goes as plain bytes.
+        let mut writer = stream;
+        writer.write_all(&bytes[sent..])
     }
 }
 
@@ -163,24 +531,24 @@ mod sys {
         PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
 
-    use super::{PATH, SAVE, on_main_thread, serve};
+    use super::{MainThread, PATH, serve};
+
+    pub type Stream = File;
 
     /// Listens at \\.\pipe\tapust-PID on a thread of its own, which has
-    /// each request saved on the main thread; `save` writes the layout to a
-    /// path.
-    pub fn listen(save: impl Fn(&Path) -> Result<(), String> + 'static) -> Result<(), String> {
+    /// each request answered on the main thread.
+    pub fn listen(host: MainThread) -> Result<(), String> {
         let name = format!(r"\\.\pipe\tapust-{}", std::process::id());
         let fail = |err: std::io::Error| format!("cannot listen at {name}: {err}");
         let wide: Vec<u16> = std::ffi::OsStr::new(&name).encode_wide().chain([0]).collect();
         let first = instance(&wide).map_err(fail)?;
-        SAVE.with_borrow_mut(|s| *s = Some(Box::new(save)));
         let accept = move || {
             let mut next = Some(first);
             // Each client gets an instance of the pipe; the next one is made
             // once it is answered.
             while let Some(pipe) = next.take().or_else(|| instance(&wide).ok()) {
                 if connected(&pipe) {
-                    serve(&pipe, on_main_thread);
+                    serve(&pipe, &host);
                 }
             }
         };
@@ -244,43 +612,170 @@ mod sys {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use parking_lot::Mutex;
 
     use super::*;
+    use crate::pty::{PaneIo, Pty, Shared};
 
-    /// A client's request reaches `serve` with the path it named, and the
+    /// A directory of its own for each test's socket.
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-control").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The layouts asked for, and the results to answer the next ones with.
+    #[derive(Default)]
+    struct Asked {
+        paths: Vec<PathBuf>,
+        results: Vec<Result<(), String>>,
+    }
+
+    /// Records the layouts asked for, answering each with the next result.
+    #[derive(Clone, Default)]
+    struct Layouts(Arc<Mutex<Asked>>);
+
+    impl Host for Layouts {
+        fn save_layout(&self, path: &Path) -> Result<(), String> {
+            let mut layouts = self.0.lock();
+            layouts.paths.push(path.to_owned());
+            layouts.results.remove(0)
+        }
+
+        fn panes(&self) -> Vec<PaneInfo> {
+            Vec::new()
+        }
+
+        fn give(&self, _: u32) -> Result<Handoff, String> {
+            Err("no panes here".to_owned())
+        }
+
+        fn settle(&self, _: u32, _: bool) {}
+    }
+
+    /// A client's request reaches the host with the path it named, and the
     /// reply, success or the reason of a failure, comes back.
     #[test]
     fn requests_are_answered() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-control");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_dir("layouts");
         let socket = dir.join("s.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let server = std::thread::spawn(move || {
-            let asked = std::cell::RefCell::new(Vec::new());
-            for result in [Ok(()), Err("disk full\nreally".to_owned())] {
-                let (stream, _) = listener.accept().unwrap();
-                serve(&stream, |path: &Path| {
-                    asked.borrow_mut().push(path.to_owned());
-                    result.clone()
-                });
-            }
-            asked.into_inner()
-        });
+        let host = Layouts::default();
+        host.0.lock().results = vec![Ok(()), Err("disk full\nreally".to_owned())];
+        sys::bind(&socket, host.clone()).unwrap();
         let ask = |file: &Path| request(sys::connect(&socket).unwrap(), file).map_err(|err| err.unwrap());
         let file = Path::new("/home/me/100% sure\nlayout");
         assert_eq!(ask(file), Ok(()));
         assert_eq!(ask(Path::new("/x")), Err("disk full really".to_owned()));
-        assert_eq!(server.join().unwrap(), [file.to_owned(), PathBuf::from("/x")]);
+        assert_eq!(host.0.lock().paths, [file.to_owned(), PathBuf::from("/x")]);
         assert!(sys::connect(&dir.join("none.sock")).is_err());
     }
 
     #[test]
-    fn requests_name_an_absolute_path() {
-        assert_eq!(parse_request(b"save-layout /a%25b\n"), Some(PathBuf::from("/a%b")));
+    fn requests_are_read() {
+        assert_eq!(parse_request(b"save-layout /a%25b\n"), Some(Request::SaveLayout(PathBuf::from("/a%b"))));
         assert_eq!(parse_request(b"save-layout a\n"), None);
         assert_eq!(parse_request(b"save-layout /a"), None);
         assert_eq!(parse_request(b"load-layout /a\n"), None);
+        assert_eq!(parse_request(b"list\n"), Some(Request::List));
+        assert_eq!(parse_request(b"give 42\n"), Some(Request::Give(42)));
+        assert_eq!(parse_request(b"give -1\n"), None);
+    }
+
+    /// One pane of a program, given on the client's thread.
+    #[derive(Clone)]
+    struct OnePane(Arc<Mutex<Option<PaneIo<term::Terminal>>>>);
+
+    impl Host for OnePane {
+        fn save_layout(&self, _: &Path) -> Result<(), String> {
+            Err("no layout here".to_owned())
+        }
+
+        fn panes(&self) -> Vec<PaneInfo> {
+            let pane = self.0.lock();
+            let info = |io: &PaneIo<term::Terminal>| {
+                let term = io.shared.term.lock();
+                let (name, title) = ("s h".to_owned(), "100% a\ntitle".to_owned());
+                PaneInfo { pid: io.pty.pid(), cols: term.cols(), rows: term.rows(), name, title }
+            };
+            pane.iter().map(info).collect()
+        }
+
+        fn give(&self, pid: u32) -> Result<Handoff, String> {
+            let mut pane = self.0.lock();
+            let io = pane.as_mut().filter(|io| io.pty.pid() == pid).ok_or("no pane runs it")?;
+            io.hand_over().map_err(|err| err.to_string())
+        }
+
+        fn settle(&self, _: u32, taken: bool) {
+            let mut pane = self.0.lock();
+            match pane.take() {
+                Some(io) if taken => io.release(),
+                Some(mut io) => {
+                    io.resume(|| {}).unwrap();
+                    *pane = Some(io);
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn contains(bytes: &[u8], text: &str) -> bool {
+        bytes.windows(text.len()).any(|w| w == text.as_bytes())
+    }
+
+    /// Waits until the terminal shows `text`.
+    fn wait_for_text(shared: &Shared<term::Terminal>, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !contains(&shared.term.lock().replay(), text) {
+            assert!(Instant::now() < deadline, "{text:?} did not come");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A process lists its pane and hands it over: a client that does not
+    /// take it leaves it going on with its holder, and one that takes it
+    /// goes on with the same program, from the screen it had.
+    #[test]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs /bin/sh")]
+    fn a_pane_is_listed_and_handed_over() {
+        let socket = test_dir("handoff").join("s.sock");
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "echo ready; while read x; do echo \"got $x $$\"; done"]);
+        let pty = Pty::spawn_command(command, 40, 10, (8, 16), Path::new("/")).unwrap();
+        let io = PaneIo::start(pty, term::Terminal::new(40, 10, 100), || {}).unwrap();
+        let pid = io.pty.pid();
+        wait_for_text(&io.shared, "ready");
+        let held = io.shared.clone();
+        let host = OnePane(Arc::new(Mutex::new(Some(io))));
+        sys::bind(&socket, host.clone()).unwrap();
+
+        let (name, title) = ("s h".to_owned(), "100% a\ntitle".to_owned());
+        assert_eq!(client::panes(&socket), Ok(vec![PaneInfo { pid, cols: 40, rows: 10, name, title }]));
+        assert_eq!(client::take(&socket, pid + 1).err(), Some("no pane runs it".to_owned()));
+
+        let taking = client::take(&socket, pid).unwrap();
+        assert!(contains(&taking.handoff.replay, "ready"), "the screen comes along");
+        drop(taking);
+        // Not taken, the pane goes on with its holder.
+        held.write(b"one\r");
+        wait_for_text(&held, &format!("got one {pid}"));
+
+        let taking = client::take(&socket, pid).unwrap();
+        assert_eq!((taking.handoff.cols, taking.handoff.rows), (40, 10));
+        let handoff = taking.confirm().unwrap();
+        assert!(host.0.lock().is_none(), "the holder let the pane go");
+        let pty = Pty::adopt(handoff.master).unwrap();
+        assert_eq!(pty.pid(), pid);
+        let mut terminal = term::Terminal::new(handoff.cols, handoff.rows, 100);
+        terminal.feed(&handoff.replay);
+        let io = PaneIo::start(pty, terminal, || {}).unwrap();
+        io.shared.write(&handoff.pending);
+        io.shared.write(b"two\r");
+        wait_for_text(&io.shared, &format!("got two {pid}"));
+        assert!(contains(&io.shared.term.lock().replay(), &format!("got one {pid}")), "the screen came along");
     }
 }

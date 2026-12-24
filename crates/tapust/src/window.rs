@@ -1169,6 +1169,60 @@ impl Window {
         p.io = Some(io);
     }
 
+    /// The panes whose programs run, as `list` gives them.
+    #[cfg(unix)]
+    pub fn handoff_panes(&self) -> Vec<crate::control::PaneInfo> {
+        let st = self.state.borrow();
+        let running = st.panes.values().filter_map(|p| Some((p, p.io.as_ref()?))).filter(|(_, io)| io.shared.exited.get().is_none());
+        running
+            .map(|(p, io)| {
+                let (cols, rows) = {
+                    let term = io.shared.term.lock();
+                    (term.cols(), term.rows())
+                };
+                let name = io.pty.foreground_name().unwrap_or_default();
+                let title = p.title_override.clone().unwrap_or_else(|| p.title.clone());
+                crate::control::PaneInfo { pid: io.pty.pid(), cols, rows, name, title }
+            })
+            .collect()
+    }
+
+    /// Stops the pane running `pid` for another process, with what that
+    /// needs to go on with it; None if no pane of this window runs it.
+    #[cfg(unix)]
+    pub fn give_pane(&self, pid: u32) -> Option<Result<crate::pty::Handoff, String>> {
+        let mut st = self.state.borrow_mut();
+        let io = st.panes.values_mut().find_map(|p| p.io.as_mut().filter(|io| io.pty.pid() == pid))?;
+        if io.shared.exited.get().is_some() {
+            return Some(Err(format!("the program of {pid} ended")));
+        }
+        Some(io.hand_over().map_err(|err| err.to_string()))
+    }
+
+    /// Ends the handoff of the pane running `pid`: taken, the pane closes
+    /// without hanging up its program; else it goes on. False if no pane of
+    /// this window runs it.
+    #[cfg(unix)]
+    pub fn settle_pane(self: &Rc<Self>, pid: u32, taken: bool) -> bool {
+        let mut st = self.state.borrow_mut();
+        let found = st.panes.iter_mut().find(|(_, p)| p.io.as_ref().is_some_and(|io| io.pty.pid() == pid));
+        let Some((&pane, p)) = found else { return false };
+        if !taken {
+            if let Some(io) = &mut p.io
+                && let Err(err) = io.resume(move || mainloop::call(move || crate::app::wake(pane)))
+            {
+                eprintln!("tapust: cannot go on with the pane: {err}");
+            }
+            return true;
+        }
+        if let Some(io) = p.io.take() {
+            io.release();
+        }
+        drop(st);
+        self.close_pane(pane);
+        true
+    }
+
     /// The size the window opens at: window-width x window-height cells and
     /// the padding, with the tab bar (ghostty's initial_size), else
     /// winit's default.
@@ -3539,6 +3593,72 @@ mod tests {
             tapust.wait_until("three more resizes", || (divider() - start - 4 * step).abs() <= 3);
             // The repeat time over, keys are text again.
             tapust.wait_until("the input method back on", || win.ime_on.get());
+        }
+
+        #[test]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+        fn a_pane_is_handed_over_to_another_process() {
+            headless::run("window::tests::sway::pane_handed_over_in_sway");
+        }
+
+        #[test]
+        #[ignore = "run in a headless sway by a_pane_is_handed_over_to_another_process"]
+        fn pane_handed_over_in_sway() {
+            use crate::control::client;
+
+            let mut tapust = Tapust::start(COMMAND, None);
+            let win = first_window(&tapust);
+            win.command(split());
+            tapust.wait_until("the split shown", || placed(&win).len() == 2);
+            let pids = || {
+                let st = win.state.borrow();
+                let mut pids: Vec<u32> = st.panes.values().filter_map(|p| Some(p.io.as_ref()?.pty.pid())).collect();
+                pids.sort();
+                pids
+            };
+            tapust.wait_until("both programs", || pids().len() == 2);
+            let (given, kept) = (pids()[0], pids()[1]);
+            let shows = |pid: u32, text: &str| {
+                let st = win.state.borrow();
+                let io = st.panes.values().find_map(|p| p.io.as_ref().filter(|io| io.pty.pid() == pid));
+                io.is_some_and(|io| io.shared.term.lock().replay().windows(text.len()).any(|w| w == text.as_bytes()))
+            };
+            let text = "line 30 of the pane";
+            tapust.wait_until("the programs' output", || shows(given, text) && shows(kept, text));
+            let socket = crate::control::path().expect("the control socket").to_owned();
+
+            // A process that does not take the pane leaves it going on.
+            let asking = socket.clone();
+            let taker = std::thread::spawn(move || {
+                let listed = client::panes(&asking).unwrap();
+                drop(client::take(&asking, given).unwrap());
+                listed
+            });
+            tapust.wait_until("the pane not taken", || taker.is_finished());
+            let mut listed: Vec<u32> = taker.join().unwrap().iter().map(|p| p.pid).collect();
+            listed.sort();
+            assert_eq!(listed, [given, kept]);
+            let typed = || {
+                let st = win.state.borrow();
+                let p = st.panes.values().find(|p| p.io.as_ref().is_some_and(|io| io.pty.pid() == given));
+                p.and_then(|p| p.io.as_ref()).expect("the pane").shared.write(b"typed");
+            };
+            typed();
+            tapust.wait_until("the pane going on", || shows(given, "typed"));
+
+            // One that takes it goes on with the program, and the pane goes.
+            let taker = std::thread::spawn(move || {
+                let taking = client::take(&socket, given).unwrap();
+                let shown = taking.handoff.replay.windows(text.len()).any(|w| w == text.as_bytes());
+                (shown, taking.confirm().unwrap())
+            });
+            tapust.wait_until("the pane taken", || taker.is_finished());
+            let (shown, handoff) = taker.join().unwrap();
+            assert!(shown, "the pane's screen comes along");
+            tapust.wait_until("the pane gone", || pids() == [kept]);
+            assert_eq!(placed(&win).len(), 1);
+            let pty = crate::pty::Pty::adopt(handoff.master).expect("the program still runs");
+            assert_eq!(pty.pid(), given);
         }
 
         /// What every pane runs in the headless sway: 30 lines of text, then

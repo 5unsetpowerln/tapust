@@ -33,6 +33,8 @@ use windows as sys;
 mod winargs;
 
 pub use sys::Pty;
+#[cfg(unix)]
+pub use sys::Handoff;
 
 const READ_BUFFER: usize = 1 << 20;
 
