@@ -102,6 +102,12 @@ pub fn listen(host: impl Host + 'static) -> Result<(), String> {
     sys::listen(MainThread)
 }
 
+/// Answers the clients of a socket at `path` with `host`, as `listen` does.
+#[cfg(all(test, unix))]
+pub(crate) fn bind(path: &Path, host: impl Host + Send + Sync + 'static) -> std::io::Result<()> {
+    sys::bind(path, host)
+}
+
 /// Has the main thread's host answer, waiting 10 s for it.
 fn on_main_thread<R: Send + 'static>(
     ask: impl FnOnce(&dyn Host) -> Result<R, String> + Send + 'static,
@@ -235,10 +241,25 @@ pub mod client {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::{Handoff, PaneInfo, sys};
     use crate::layout;
+
+    /// $XDG_RUNTIME_DIR/tapust, where each process that holds panes has
+    /// its socket.
+    pub fn dir() -> Result<PathBuf, String> {
+        sys::dir()
+    }
+
+    /// The sockets in `dir`.
+    pub fn sockets_in(dir: &Path) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let mut sockets: Vec<PathBuf> =
+            entries.map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext == "sock")).collect();
+        sockets.sort();
+        sockets
+    }
 
     /// The panes the process at `socket` holds.
     pub fn panes(socket: &Path) -> Result<Vec<PaneInfo>, String> {
@@ -393,7 +414,7 @@ mod sys {
     const TAKING: Duration = Duration::from_secs(10);
 
     /// $XDG_RUNTIME_DIR/tapust, where each process has its socket.
-    fn dir() -> Result<PathBuf, String> {
+    pub(super) fn dir() -> Result<PathBuf, String> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
         Ok(Path::new(&runtime).join("tapust"))
     }

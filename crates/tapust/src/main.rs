@@ -11,6 +11,8 @@ mod config;
 mod control;
 mod copy;
 mod edit;
+#[cfg(unix)]
+mod handoff;
 mod icon;
 #[cfg(all(test, target_os = "linux"))]
 mod headless;
@@ -42,6 +44,11 @@ use std::path::PathBuf;
 
 use winit::event_loop::EventLoop;
 
+#[cfg(unix)]
+const USAGE: &str = "usage: tapust [--fork] [--load-layout FILE | -e PROGRAM [ARGS...]]
+       tapust --save-layout FILE
+       tapust panes";
+#[cfg(windows)]
 const USAGE: &str = "usage: tapust [--fork] [--load-layout FILE | -e PROGRAM [ARGS...]]
        tapust --save-layout FILE";
 
@@ -54,6 +61,9 @@ enum Cli {
     Run { fork: bool, command: Option<Vec<OsString>>, layout: Option<PathBuf> },
     /// Ask the tapust running this pane to write its layout to the file.
     SaveLayout(PathBuf),
+    /// List the panes of this user's tapust processes.
+    #[cfg(unix)]
+    Panes,
 }
 
 fn parse_args(args: &[OsString]) -> Option<Cli> {
@@ -61,6 +71,8 @@ fn parse_args(args: &[OsString]) -> Option<Cli> {
     let (command, layout) = match &args[usize::from(fork)..] {
         [] => (None, None),
         [flag, file] if flag == "--save-layout" && !fork => return Some(Cli::SaveLayout(file.into())),
+        #[cfg(unix)]
+        [word] if word == "panes" && !fork => return Some(Cli::Panes),
         [flag, file] if flag == "--load-layout" => (None, Some(file.into())),
         [flag, program @ ..] if flag == "-e" && !program.is_empty() => (Some(program.to_vec()), None),
         _ => return None,
@@ -142,6 +154,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             return Ok(());
         }
+        #[cfg(unix)]
+        Cli::Panes => {
+            if let Err(err) = handoff::list() {
+                eprintln!("tapust: {err}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         // Read before anything starts, so that a bad file is all that happens.
         Cli::Run { fork: false, command, layout } => {
             (command, layout.map(|file| layout::Layout::read(&file)).transpose()?)
@@ -192,7 +212,9 @@ mod tests {
         assert_eq!(parse(&["--fork"]), run(true, None, None));
         assert_eq!(parse(&["--fork", "--load-layout", "f"]), run(true, None, Some("f")));
         assert_eq!(parse(&["--fork", "-e", "--fork"]), run(true, Some(&["--fork"]), None));
-        let bad: [&[&str]; 8] = [
+        #[cfg(unix)]
+        assert_eq!(parse(&["panes"]), Some(Cli::Panes));
+        let bad: [&[&str]; 10] = [
             &["-e"],
             &["--load-layout"],
             &["--save-layout"],
@@ -201,6 +223,8 @@ mod tests {
             &["--fork", "--save-layout", "f"],
             &["--load-layout", "f", "--fork"],
             &["--fork", "--fork"],
+            &["panes", "x"],
+            &["--fork", "panes"],
         ];
         for bad in bad {
             assert_eq!(parse(bad), None, "{bad:?}");
