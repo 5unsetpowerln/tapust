@@ -58,6 +58,9 @@ type TermSize = (u16, u16, (u32, u32));
 /// handle's HANDLE_EXTRA_SIZE).
 const DIVIDER_GRAB: i32 = 6;
 
+#[cfg(unix)]
+mod tmux;
+
 pub struct Pane {
     pub surface: Rc<Surface>,
     pub io: Option<PaneIo<term::Terminal>>,
@@ -88,6 +91,9 @@ pub struct State {
     shown: Option<Overlay>,
     window_title_override: Option<String>,
     tick: Option<Source>,
+    /// The programs of the panes tmux runs in, by their pid.
+    #[cfg(unix)]
+    away: HashMap<u32, tmux::Away>,
 }
 
 /// The OS's window and what draws into it.
@@ -516,7 +522,15 @@ impl Window {
     pub fn build(app: &Rc<App>, session: Session) -> Rc<Window> {
         let win = Rc::new(Window {
             app: app.clone(),
-            state: RefCell::new(State { session, panes: HashMap::new(), shown: None, window_title_override: None, tick: None }),
+            state: RefCell::new(State {
+                session,
+                panes: HashMap::new(),
+                shown: None,
+                window_title_override: None,
+                tick: None,
+                #[cfg(unix)]
+                away: HashMap::new(),
+            }),
             os: RefCell::new(None),
             modal: RefCell::new(None),
             toasts: RefCell::new(Vec::new()),
@@ -1152,10 +1166,7 @@ impl Window {
                 return;
             }
         };
-        let mut terminal = term::Terminal::new(cols, rows, config.scrollback_lines);
-        terminal.set_default_palette(config.term_palette());
-        terminal.set_default_cursor(config.cursor_style, config.cursor_style_blink);
-        let io = match PaneIo::start(pty, terminal, move || mainloop::call(move || crate::app::wake(pane))) {
+        let io = match PaneIo::start(pty, self.new_terminal(cols, rows), move || mainloop::call(move || crate::app::wake(pane))) {
             Ok(io) => io,
             Err(err) => {
                 eprintln!("tapust: cannot start the pane's I/O: {err}");
@@ -1169,7 +1180,17 @@ impl Window {
         p.io = Some(io);
     }
 
-    /// The panes whose programs run, as `list` gives them.
+    /// A terminal for a pane's program, with the configured defaults.
+    fn new_terminal(&self, cols: u16, rows: u16) -> term::Terminal {
+        let config = self.app.config();
+        let mut terminal = term::Terminal::new(cols, rows, config.scrollback_lines);
+        terminal.set_default_palette(config.term_palette());
+        terminal.set_default_cursor(config.cursor_style, config.cursor_style_blink);
+        terminal
+    }
+
+    /// The panes whose programs run, as `list` gives them, with the
+    /// programs waiting aside for tmux.
     #[cfg(unix)]
     pub fn handoff_panes(&self) -> Vec<crate::control::PaneInfo> {
         let st = self.state.borrow();
@@ -1184,6 +1205,7 @@ impl Window {
                 let title = p.title_override.clone().unwrap_or_else(|| p.title.clone());
                 crate::control::PaneInfo { pid: io.pty.pid(), cols, rows, name, title }
             })
+            .chain(tmux::held_panes(&st))
             .collect()
     }
 
@@ -1192,6 +1214,9 @@ impl Window {
     #[cfg(unix)]
     pub fn give_pane(&self, pid: u32) -> Option<Result<crate::pty::Handoff, String>> {
         let mut st = self.state.borrow_mut();
+        if let Some(given) = tmux::give(&mut st, pid) {
+            return Some(given);
+        }
         let io = st.panes.values_mut().find_map(|p| p.io.as_mut().filter(|io| io.pty.pid() == pid))?;
         if io.shared.exited.get().is_some() {
             return Some(Err(format!("the program of {pid} ended")));
@@ -1204,6 +1229,9 @@ impl Window {
     /// this window runs it.
     #[cfg(unix)]
     pub fn settle_pane(self: &Rc<Self>, pid: u32, taken: bool) -> bool {
+        if self.settle_away(pid, taken) {
+            return true;
+        }
         let mut st = self.state.borrow_mut();
         let found = st.panes.iter_mut().find(|(_, p)| p.io.as_ref().is_some_and(|io| io.pty.pid() == pid));
         let Some((&pane, p)) = found else { return false };
@@ -1315,6 +1343,10 @@ impl Window {
             self.queue_reconcile();
         }
         if let Some(exit) = exit {
+            #[cfg(unix)]
+            if self.tmux_ended(pane) {
+                return;
+            }
             self.child_exited(pane, &surface, exit);
         }
     }
@@ -1466,6 +1498,8 @@ impl Window {
                 Effect::Destroy { pane } => {
                     self.app.forget_owner(pane);
                     self.state.borrow_mut().panes.remove(&pane);
+                    #[cfg(unix)]
+                    self.pane_left(pane);
                     if self.grab.get() == Some(pane) {
                         self.grab.set(None);
                     }
@@ -3661,6 +3695,74 @@ mod tests {
             tapust.wait_until("the pane gone", || pids() == [kept]);
             assert_eq!(placed(&win).len(), 1);
             assert_eq!(pty.pid(), given);
+        }
+
+        /// tmux runs in a pane as if it had been started there, and the
+        /// pane's program goes on in its session; tmux that ends before it
+        /// takes the program gives it back to the pane.
+        #[test]
+        fn a_pane_moves_into_tmux() {
+            headless::run("window::tests::sway::pane_moved_into_tmux_in_sway");
+        }
+
+        #[test]
+        #[ignore = "run in a headless sway by a_pane_moves_into_tmux"]
+        fn pane_moved_into_tmux_in_sway() {
+            use std::os::unix::fs::DirBuilderExt;
+            use std::sync::atomic::Ordering;
+
+            use crate::control::client;
+            use crate::handoff::tests::{END, RELAY, RELAY_BY_TEST, Tmux};
+
+            // The tmux run without -S finds this server, which reads no
+            // configuration and stays without sessions.
+            let tmpdir = PathBuf::from(std::env::var_os("TMUX_TMPDIR").expect("the tests' tmux directory"));
+            let base = tmpdir.join(format!("tmux-{}", unsafe { libc::getuid() }));
+            std::fs::DirBuilder::new().mode(0o700).create(&base).expect("tmux's directory");
+            let tmux = Tmux::server(base.join("default"));
+            let program = "printf 'line %s of the pane\\n' $(seq 30); while read x; do echo \"got $x $$\"; done";
+            let mut tapust = Tapust::start(program, None);
+            let win = first_window(&tapust);
+            let running = || {
+                let st = win.state.borrow();
+                st.panes.values().next().and_then(|p| Some(p.io.as_ref()?.pty.pid()))
+            };
+            let shows = |text: &str| {
+                let st = win.state.borrow();
+                let io = st.panes.values().next().and_then(|p| p.io.as_ref());
+                io.is_some_and(|io| io.shared.term.lock().replay().windows(text.len()).any(|w| w == text.as_bytes()))
+            };
+            let type_in = |text: &[u8]| {
+                let st = win.state.borrow();
+                st.panes.values().next().and_then(|p| p.io.as_ref()).expect("the pane").shared.write(text);
+            };
+            tapust.wait_until("the program's output", || shows("line 30 of the pane"));
+            let pid = running().expect("the program");
+            let socket = crate::control::path().expect("the control socket").to_owned();
+            let ask = |tapust: &mut Tapust| {
+                let socket = socket.clone();
+                let asking = std::thread::spawn(move || client::tmux(&socket, pid));
+                tapust.wait_until("the end of the move", || asking.is_finished());
+                asking.join().unwrap()
+            };
+
+            // tmux that ends before it takes the program gives it back.
+            RELAY_BY_TEST.store(END, Ordering::Relaxed);
+            let ended = ask(&mut tapust);
+            assert!(ended.as_ref().is_err_and(|err| err.starts_with("tmux ended")), "{ended:?}");
+            assert_eq!(running(), Some(pid));
+            type_in(b"back\r");
+            tapust.wait_until("the program back", || shows(&format!("got back {pid}")));
+
+            // tmux that runs the relay takes it with its screen, and the pane
+            // shows tmux, where what is typed goes to the program.
+            RELAY_BY_TEST.store(RELAY, Ordering::Relaxed);
+            assert_eq!(ask(&mut tapust), Ok(()));
+            assert_ne!(running(), Some(pid), "the pane runs the tmux client");
+            tapust.wait_until("the screen in tmux", || tmux.screen().contains("line 30 of the pane"));
+            type_in(b"on\r");
+            tapust.wait_until("the program in tmux", || tmux.screen().contains(&format!("got on {pid}")));
+            tapust.wait_until("tmux in the pane", || shows(&format!("got on {pid}")));
         }
 
         /// What every pane runs in the headless sway: 30 lines of text, then

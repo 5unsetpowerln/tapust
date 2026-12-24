@@ -6,6 +6,7 @@
 //! a socket of its own as tapust does, so that the pane can move on from
 //! there.
 
+use std::ffi::OsString;
 use std::borrow::Borrow;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -44,6 +45,16 @@ fn lines_in(dir: &Path) -> Vec<String> {
         format!("{:<8} {size:<9} {:<15} {}", pane.pid, pane.name, pane.title).trim_end().to_owned()
     };
     panes.iter().map(line).collect()
+}
+
+/// The command that relays the pane running `pid` to the terminal it runs
+/// in, which tapust has tmux run in the session it makes for the pane.
+pub fn relay_command(pid: u32) -> std::io::Result<Vec<OsString>> {
+    #[cfg(test)]
+    if let Some(command) = tests::relay_by_test(pid) {
+        return Ok(command);
+    }
+    Ok(vec![std::env::current_exe()?.into_os_string(), "relay".into(), pid.to_string().into()])
 }
 
 /// Goes on with the pane running `pid` in the terminal this runs in, until
@@ -351,9 +362,10 @@ fn hear_signals(events: mpsc::Sender<Event>) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::process::Command;
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -403,23 +415,59 @@ mod tests {
         );
     }
 
+    /// What `relay_command` gives in a test, whose binary is no tapust:
+    /// with `RELAY`, the relay as the test binary runs it; with `END`, a
+    /// command that ends at once; else tapust's own.
+    pub(crate) static RELAY_BY_TEST: AtomicU8 = AtomicU8::new(0);
+    pub(crate) const RELAY: u8 = 1;
+    pub(crate) const END: u8 = 2;
+
+    pub(crate) fn relay_by_test(pid: u32) -> Option<Vec<OsString>> {
+        match RELAY_BY_TEST.load(Ordering::Relaxed) {
+            RELAY => Some(test_relay(pid)),
+            END => Some(vec!["true".into()]),
+            _ => None,
+        }
+    }
+
+    /// `tapust relay pid` as the test binary runs it.
+    fn test_relay(pid: u32) -> Vec<OsString> {
+        let exe = std::env::current_exe().expect("the test binary");
+        let mut command = vec!["env".into(), format!("TAPUST_TEST_RELAY={pid}").into(), exe.into_os_string()];
+        command.extend(["--exact", "handoff::tests::relay_in_a_tmux_pane", "--ignored", "--nocapture", "--test-threads=1"].map(OsString::from));
+        command
+    }
+
+    /// tapust has tmux run itself as the relay.
+    #[test]
+    fn the_relay_is_tapust_itself() {
+        let exe = std::env::current_exe().unwrap().into_os_string();
+        assert_eq!(relay_command(42).unwrap(), [exe, "relay".into(), "42".into()]);
+    }
+
     /// tmux with a server of the test's own at `socket`, which it ends when
     /// dropped. TMUX is left out, so that the tmux the tests may run in is
     /// never asked.
-    struct Tmux {
+    pub(crate) struct Tmux {
         socket: PathBuf,
     }
 
     impl Tmux {
+        /// Starts a server of no sessions at `socket`, which reads no
+        /// configuration and stays until dropped.
+        pub(crate) fn server(socket: PathBuf) -> Tmux {
+            let tmux = Tmux { socket };
+            assert!(tmux.run(&["start-server", ";", "set-option", "-g", "exit-empty", "off"]), "tmux started");
+            tmux
+        }
+
         /// Starts a session `t` of one pane, which runs `tapust relay pid`
         /// with the sockets in `runtime`.
         fn relaying(socket: PathBuf, runtime: &Path, pid: u32) -> Tmux {
             let tmux = Tmux { socket };
-            let exe = std::env::current_exe().expect("the test binary");
             let mut command = tmux.command();
-            command.env("XDG_RUNTIME_DIR", runtime).env("TAPUST_TEST_TAKE", pid.to_string()).env_remove(control::ENV);
-            command.args(["new-session", "-d", "-s", "t", "-x", "100", "-y", "30", "--"]).arg(exe);
-            command.args(["--exact", "handoff::tests::relay_in_a_tmux_pane", "--ignored", "--nocapture", "--test-threads=1"]);
+            command.env("XDG_RUNTIME_DIR", runtime).env_remove(control::ENV);
+            command.args(["new-session", "-d", "-s", "t", "-x", "100", "-y", "30", "--"]).args(test_relay(pid));
             assert!(command.status().expect("tmux runs").success(), "tmux started");
             tmux
         }
@@ -430,13 +478,13 @@ mod tests {
             command
         }
 
-        fn run(&self, args: &[&str]) -> bool {
+        pub(crate) fn run(&self, args: &[&str]) -> bool {
             self.command().args(args).output().expect("tmux runs").status.success()
         }
 
-        /// What the pane shows.
-        fn screen(&self) -> String {
-            let shown = self.command().args(["capture-pane", "-p", "-t", "t"]).output().expect("tmux runs");
+        /// What the pane of its one session shows.
+        pub(crate) fn screen(&self) -> String {
+            let shown = self.command().args(["capture-pane", "-p"]).output().expect("tmux runs");
             String::from_utf8_lossy(&shown.stdout).into_owned()
         }
 
@@ -463,7 +511,7 @@ mod tests {
     #[test]
     #[ignore = "the tmux tests run it in a pane"]
     fn relay_in_a_tmux_pane() {
-        let pid = std::env::var("TAPUST_TEST_TAKE").expect("the pid to take").parse().expect("a pid");
+        let pid = std::env::var("TAPUST_TEST_RELAY").expect("the pid to relay").parse().expect("a pid");
         relay_pane(pid).expect("tapust relay");
     }
 

@@ -70,6 +70,11 @@ pub fn run(name: &str) {
         .env("XDG_CONFIG_HOME", dir.join("config"))
         // The profiles' uses are written in the test's directory, not the user's.
         .env("XDG_STATE_HOME", dir.join("state"))
+        // A tmux run without -S has its server in the test's directory, not
+        // the user's.
+        .env("TMUX_TMPDIR", dir)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
         .env_remove("DISPLAY")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .status()

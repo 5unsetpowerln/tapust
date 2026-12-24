@@ -557,6 +557,12 @@ impl control::Host for Control {
         let windows = self.0.upgrade().map(|app| app.windows()).unwrap_or_default();
         let _ = windows.iter().any(|window| window.settle_pane(pid, taken));
     }
+
+    #[cfg(unix)]
+    fn tmux(&self, pid: u32) -> Result<control::Moving, String> {
+        let windows = self.0.upgrade().ok_or("tapust is ending")?.windows();
+        windows.iter().find_map(|window| window.tmux_pane(pid)).unwrap_or_else(|| Err(format!("no pane runs {pid}")))
+    }
 }
 
 /// Runs on the main thread when a pane's I/O thread has news.
