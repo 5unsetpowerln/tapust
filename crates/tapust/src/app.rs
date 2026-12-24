@@ -565,6 +565,18 @@ impl control::Host for Control {
     }
 }
 
+/// Runs `f` on the main thread with the window of `pane`, if it still has
+/// one.
+#[cfg(unix)]
+pub fn with_window_of(pane: PaneId, f: impl FnOnce(&Rc<Window>) + Send + 'static) {
+    mainloop::call(move || {
+        let app = APP.with(|a| a.borrow().clone());
+        if let Some(window) = app.and_then(|app| app.owner(pane)) {
+            f(&window);
+        }
+    });
+}
+
 /// Runs on the main thread when a pane's I/O thread has news.
 pub fn wake(pane: PaneId) {
     let app = APP.with(|a| a.borrow().clone());

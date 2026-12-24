@@ -1,6 +1,7 @@
 //! tmux run in a pane as if it had been started there, in a session whose
 //! pane runs the relay of the pane's program: the program waits aside until
-//! the relay takes it, while the pane shows the tmux client.
+//! the relay takes it, while the pane shows the tmux client. Once tmux ends
+//! in the pane, as when it is detached there, the program comes back.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -9,7 +10,7 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use super::{PaneId, State, Window};
-use crate::control::{Moving, PaneInfo};
+use crate::control::{Moving, PaneInfo, client};
 use crate::mainloop;
 use crate::pty::{Handoff, PaneIo, Program, Pty};
 
@@ -25,6 +26,43 @@ pub(super) struct Away {
     giving: bool,
     /// tmux ended in the pane while it was taking the program.
     ended: bool,
+    /// tmux took it, and it is being taken back.
+    returning: bool,
+}
+
+/// A program taken back from its holder, which waits for `started`.
+struct Back {
+    pty: Pty,
+    /// The size its state is for.
+    cols: u16,
+    rows: u16,
+    pending: Vec<u8>,
+    replay: Vec<u8>,
+    taken: client::Taken,
+}
+
+/// Takes the program `pid` back for `pane` on a thread of its own, up to
+/// its holder's confirmation, and goes on with it on the main thread.
+fn take_back(pane: PaneId, pid: u32) {
+    let fetching = std::thread::Builder::new().name("tmux-back".into()).spawn(move || {
+        let back = fetch(pid);
+        crate::app::with_window_of(pane, move |window| window.came_back(pane, pid, back));
+    });
+    if let Err(err) = fetching {
+        let back = Err(format!("cannot take {pid} back: {err}"));
+        crate::app::with_window_of(pane, move |window| window.came_back(pane, pid, back));
+    }
+}
+
+/// Takes the program `pid` from the process that holds it, ready to go on
+/// with before the holder lets it go.
+fn fetch(pid: u32) -> Result<Back, String> {
+    let socket = crate::handoff::holder_of(&client::dir()?, pid)?;
+    let (handoff, taking) = client::take(&socket, pid)?;
+    let Handoff { master, cols, rows, pending, replay } = handoff;
+    let pty = Pty::adopt(master).map_err(|err| format!("cannot take {pid} back: {err}"))?;
+    let taken = taking.confirm()?;
+    Ok(Back { pty, cols, rows, pending, replay, taken })
 }
 
 /// How long the program of a closed pane waits for tmux to take it, as
@@ -106,7 +144,7 @@ impl Window {
             }
         }
         let (moved, moving) = mpsc::channel();
-        st.away.insert(pid, Away { pane, io: program, moved: Some(moved), giving: false, ended: false });
+        st.away.insert(pid, Away { pane, io: program, moved: Some(moved), giving: false, ended: false, returning: false });
         Some(Ok(moving))
     }
 
@@ -170,8 +208,8 @@ impl Window {
         true
     }
 
-    /// tmux ended in `pane`: a program still waiting aside comes back to
-    /// it. False if no program of the pane is away, or tmux took it.
+    /// tmux ended in `pane`: its program comes back, from aside or from
+    /// whoever holds it now. False if no program of the pane is away.
     pub(super) fn tmux_ended(self: &Rc<Self>, pane: PaneId) -> bool {
         let mut guard = self.state.borrow_mut();
         let st = &mut *guard;
@@ -181,8 +219,11 @@ impl Window {
             return true;
         }
         let Some(program) = away.io.take() else {
-            st.away.remove(&pid);
-            return false;
+            if !away.returning {
+                away.returning = true;
+                take_back(pane, pid);
+            }
+            return true;
         };
         let moved = away.moved.take();
         st.away.remove(&pid);
@@ -212,6 +253,55 @@ impl Window {
         // What the program did meanwhile, its end too.
         self.wake(pane);
         true
+    }
+
+    /// Goes on with the program `pid` taken back for `pane`. If it could not
+    /// come back, it goes on where it is, and the pane closes.
+    fn came_back(self: &Rc<Self>, pane: PaneId, pid: u32, back: Result<Back, String>) {
+        let mut guard = self.state.borrow_mut();
+        let st = &mut *guard;
+        st.away.remove(&pid);
+        let Some(p) = st.panes.get_mut(&pane) else { return };
+        let Some((cols, rows)) = p.io.as_ref().map(|client| {
+            let term = client.shared.term.lock();
+            (term.cols(), term.rows())
+        }) else {
+            return;
+        };
+        let started = back.and_then(|back| {
+            let mut terminal = self.new_terminal(back.cols, back.rows);
+            terminal.feed(&back.replay);
+            terminal.resize(cols, rows);
+            let wake = move || mainloop::call(move || crate::app::wake(pane));
+            let io = PaneIo::start(back.pty, terminal, wake).map_err(|err| format!("cannot take {pid} back: {err}"))?;
+            io.shared.write(&back.pending);
+            Ok((io, back.taken))
+        });
+        let (io, taken) = match started {
+            Ok(started) => started,
+            Err(err) => {
+                eprintln!("tapust: the program {pid} did not come back from tmux: {err}");
+                drop(guard);
+                self.close_pane(pane);
+                return;
+            }
+        };
+        let client = p.io.replace(io);
+        p.child_exited = false;
+        taken.started();
+        if let Some(io) = &mut p.io {
+            io.pty.hold();
+            if let Some(cell) = p.surface.cell_size() {
+                let _ = io.pty.resize(cols, rows, cell);
+            }
+            p.surface.attach(io.shared.clone());
+            if let Some(name) = io.pty.foreground_name() {
+                st.session.set_auto_name(pane, &name);
+            }
+        }
+        drop(guard);
+        drop(client);
+        self.wake(pane);
     }
 
     /// `pane` closed: a program of it still waiting aside waits a while

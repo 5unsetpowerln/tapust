@@ -64,7 +64,7 @@ pub fn relay_pane(pid: u32) -> Result<(), String> {
 }
 
 /// The socket in `dir` of the process that holds the pane running `pid`.
-fn holder_of(dir: &Path, pid: u32) -> Result<PathBuf, String> {
+pub(crate) fn holder_of(dir: &Path, pid: u32) -> Result<PathBuf, String> {
     let holds = |socket: &PathBuf| client::panes(socket).is_ok_and(|panes| panes.iter().any(|pane| pane.pid == pid));
     let holder = client::sockets_in(dir).into_iter().find(holds);
     holder.ok_or_else(|| format!("no pane runs {pid}; tapust panes lists the panes"))

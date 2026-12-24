@@ -3698,8 +3698,9 @@ mod tests {
         }
 
         /// tmux runs in a pane as if it had been started there, and the
-        /// pane's program goes on in its session; tmux that ends before it
-        /// takes the program gives it back to the pane.
+        /// pane's program goes on in its session; detached in the pane, tmux
+        /// gives the program back. tmux that ends before it takes the
+        /// program gives it back too.
         #[test]
         fn a_pane_moves_into_tmux() {
             headless::run("window::tests::sway::pane_moved_into_tmux_in_sway");
@@ -3763,6 +3764,14 @@ mod tests {
             type_in(b"on\r");
             tapust.wait_until("the program in tmux", || tmux.screen().contains(&format!("got on {pid}")));
             tapust.wait_until("tmux in the pane", || shows(&format!("got on {pid}")));
+
+            // Detached in the pane, tmux gives the program back to it, and
+            // its session ends with the relay.
+            type_in(b"\x02d");
+            tapust.wait_until("the program back from tmux", || running() == Some(pid));
+            type_in(b"home\r");
+            tapust.wait_until("the program in the pane", || shows(&format!("got home {pid}")));
+            tapust.wait_until("the session gone", || !tmux.run(&["has-session"]));
         }
 
         /// What every pane runs in the headless sway: 30 lines of text, then
