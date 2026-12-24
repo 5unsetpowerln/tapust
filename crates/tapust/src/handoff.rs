@@ -169,31 +169,40 @@ impl Host for Holder {
 fn relay(socket: &Path, pid: u32) -> Result<(), String> {
     let fail = |err: std::io::Error| format!("cannot relay: {err}");
     let (cols, rows, cell) = size().map_err(|err| format!("tapust take runs in a terminal: {err}"))?;
-    let taking = client::take(socket, pid)?;
-    // The pane's state at the size here, which the terminal here shows first.
+    let (handoff, taking) = client::take(socket, pid)?;
+    // What can fail is made ready before the holder stops for good, so that
+    // a failure leaves the pane running with it.
+    let pty = Pty::adopt(handoff.master).map_err(fail)?;
     let scrollback = crate::config::Config::default().scrollback_lines;
-    let mut term = term::Terminal::new(taking.handoff.cols, taking.handoff.rows, scrollback);
-    term.feed(&taking.handoff.replay);
+    let mut term = term::Terminal::new(handoff.cols, handoff.rows, scrollback);
+    term.feed(&handoff.replay);
     term.resize(cols, rows);
+    // The pane's state at the size here, which the terminal here shows first.
     let screen = term.replay();
-    let Handoff { master, pending, .. } = taking.confirm()?;
-    // The program is the relay's from here, hung up if the relay goes.
-    let pty = Pty::adopt(master).map_err(fail)?;
     let mut out = File::from(std::io::stdout().as_fd().try_clone_to_owned().map_err(fail)?);
+    let relay = Relay { term, out: out.try_clone().map_err(fail)? };
     let raw = Raw::enter().map_err(fail)?;
-    out.write_all(&screen).map_err(fail)?;
-    pty.resize(cols, rows, cell).map_err(fail)?;
     let (events, heard) = mpsc::channel();
     let holding = Arc::new(Holding { pane: Mutex::new(None), events });
-    let relay = Relay { term, out: out.try_clone().map_err(fail)? };
-    let io = PaneIo::start(pty, relay, holding.notify()).map_err(fail)?;
-    io.shared.write(&pending);
-    *holding.pane.lock() = Some(io);
     control::listen_threaded(Holder(holding.clone()))?;
+    let _listening = Listening;
     hear_signals(holding.events.clone()).map_err(fail)?;
+    let taken = taking.confirm()?;
+    // Until the relay tells the holder that the pane runs here, a failure
+    // leaves it to the holder, which kept its copy of the PTY.
+    out.write_all(&screen).map_err(fail)?;
+    let io = PaneIo::start(pty, relay, holding.notify()).map_err(fail)?;
+    io.shared.write(&handoff.pending);
+    *holding.pane.lock() = Some(io);
     let input = holding.clone();
     std::thread::Builder::new().name("input".into()).spawn(move || relay_input(&input)).map_err(fail)?;
-    let taken = loop {
+    taken.started();
+    // The program is the relay's from here, hung up if the relay goes.
+    if let Some(io) = &mut *holding.pane.lock() {
+        io.pty.hold();
+        let _ = io.pty.resize(cols, rows, cell);
+    }
+    let moved_on = loop {
         match heard.recv() {
             Ok(Event::News) => {
                 if holding.pane.lock().as_ref().is_some_and(|io| io.shared.exited.get().is_some()) {
@@ -210,15 +219,23 @@ fn relay(socket: &Path, pid: u32) -> Result<(), String> {
             Ok(Event::Closed) | Err(_) => break false,
         }
     };
-    control::remove();
     // A program still here is hung up.
     drop(holding.pane.lock().take());
-    if taken {
+    if moved_on {
         // The pane goes on elsewhere: the terminal here leaves its modes.
         let _ = out.write_all(b"\x1b[?1049l\x1bc");
     }
     drop(raw);
     Ok(())
+}
+
+/// Removes the relay's socket when dropped.
+struct Listening;
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        control::remove();
+    }
 }
 
 /// Writes what is typed here to the program, until the terminal here is
@@ -483,11 +500,10 @@ mod tests {
         assert_eq!(listed, [(pid, 90, 25, "sh".to_owned())]);
 
         // Another process takes the pane from tmux, and tapust take ends.
-        let handoff = client::take(relay, pid).unwrap().confirm().unwrap();
-        wait_until("tmux ending", || !tmux.run(&["has-session"]));
-        assert!(!relay.exists(), "tapust take removed its socket");
+        let (handoff, taking) = client::take(relay, pid).unwrap();
         let pty = Pty::adopt(handoff.master).unwrap();
         assert_eq!(pty.pid(), pid);
+        let taken = taking.confirm().unwrap();
         // SAFETY: a pidfd of the program, readable once it ended.
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) } as libc::c_int;
         assert!(pidfd >= 0, "the program runs");
@@ -497,7 +513,11 @@ mod tests {
         let mut terminal = term::Terminal::new(handoff.cols, handoff.rows, 1000);
         terminal.feed(&handoff.replay);
         assert!(contains(&terminal.replay(), &format!("typed {pid}")), "the screen in tmux comes along");
-        let io = PaneIo::start(pty, terminal, || {}).unwrap();
+        let mut io = PaneIo::start(pty, terminal, || {}).unwrap();
+        taken.started();
+        io.pty.hold();
+        wait_until("tmux ending", || !tmux.run(&["has-session"]));
+        assert!(!relay.exists(), "tapust take removed its socket");
         io.shared.write(&handoff.pending);
         io.shared.write(b"echo back $$\r");
         wait_for_text(&io.shared, &format!("back {pid}"));

@@ -195,7 +195,9 @@ impl Pty {
 /// Handing the PTY over to another holder.
 impl Pty {
     /// Goes on with a PTY whose master another holder handed over, and with
-    /// the process on it, the session leader of its slave side.
+    /// the process on it, the session leader of its slave side. Dropped, it
+    /// leaves the process be until `hold`, so that a handoff that fails
+    /// leaves the process to the holder.
     pub fn adopt(master: OwnedFd) -> io::Result<Pty> {
         let fd = master.as_raw_fd();
         cvt(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
@@ -204,7 +206,13 @@ impl Pty {
         let mut pid: libc::pid_t = 0;
         cvt(unsafe { libc::ioctl(fd, libc::TIOCGSID, &mut pid) })?;
         let pidfd = pidfd_open(pid)?;
-        Ok(Pty { master, process: Process::Adopted { pid, pidfd }, started: Instant::now(), hang_up: true })
+        Ok(Pty { master, process: Process::Adopted { pid, pidfd }, started: Instant::now(), hang_up: false })
+    }
+
+    /// Hangs the process up when dropped, as a PTY tapust started does: a
+    /// PTY taken over does once the handoff is done.
+    pub fn hold(&mut self) {
+        self.hang_up = true;
     }
 
     /// The process on the other side, the same whichever holder has the PTY.
@@ -617,7 +625,7 @@ mod tests {
     /// while another copy of the master keeps the PTY open.
     #[test]
     #[cfg_attr(not(feature = "external-tests"), ignore = "runs /bin/sh")]
-    fn an_adopted_pty_hangs_up_its_process() {
+    fn an_adopted_pty_hangs_up_its_process_once_held() {
         let (mut io, rx) = start("echo ready; read x");
         wait_for(&io, &rx, |out, _| out.ends_with(b"ready\r\n"));
         io.pause();
@@ -625,9 +633,15 @@ mod tests {
         let spare = master.try_clone().unwrap();
         let pidfd = io.pty.pidfd().unwrap();
         io.release();
-        let (io, _rx) = record(Pty::adopt(master).unwrap());
-        drop(io);
         let mut exited = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // Before it is held, as while a handoff can still fail, it leaves the process be.
+        let (io, _rx) = record(Pty::adopt(master.try_clone().unwrap()).unwrap());
+        drop(io);
+        assert_eq!(unsafe { libc::poll(&mut exited, 1, 100) }, 0, "the process hung up before it was held");
+        let mut pty = Pty::adopt(master).unwrap();
+        pty.hold();
+        let (io, _rx) = record(pty);
+        drop(io);
         assert_eq!(unsafe { libc::poll(&mut exited, 1, 10_000) }, 1, "the process did not end");
         drop(spare);
     }

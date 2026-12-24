@@ -3648,16 +3648,18 @@ mod tests {
 
             // One that takes it goes on with the program, and the pane goes.
             let taker = std::thread::spawn(move || {
-                let taking = client::take(&socket, given).unwrap();
-                let shown = taking.handoff.replay.windows(text.len()).any(|w| w == text.as_bytes());
-                (shown, taking.confirm().unwrap())
+                let (handoff, taking) = client::take(&socket, given).unwrap();
+                let shown = handoff.replay.windows(text.len()).any(|w| w == text.as_bytes());
+                let mut pty = crate::pty::Pty::adopt(handoff.master).expect("the program still runs");
+                taking.confirm().unwrap().started();
+                pty.hold();
+                (shown, pty)
             });
             tapust.wait_until("the pane taken", || taker.is_finished());
-            let (shown, handoff) = taker.join().unwrap();
+            let (shown, pty) = taker.join().unwrap();
             assert!(shown, "the pane's screen comes along");
             tapust.wait_until("the pane gone", || pids() == [kept]);
             assert_eq!(placed(&win).len(), 1);
-            let pty = crate::pty::Pty::adopt(handoff.master).expect("the program still runs");
             assert_eq!(pty.pid(), given);
         }
 

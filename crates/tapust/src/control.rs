@@ -15,10 +15,11 @@
 //! - `give PID` is answered `ok COLS ROWS PENDING REPLAY`, sent with a copy
 //!   of the PTY master of the pane running PID, then the PENDING bytes of
 //!   input not written to the PTY yet and the REPLAY bytes of the
-//!   terminal's state. The pane stops until the client sends `taken`: then
-//!   `ok` is the answer, and the pane goes without hanging up its program.
-//!   Without `taken`, or when the answer cannot be written, the pane goes
-//!   on.
+//!   terminal's state. The pane stops until the client sends `taken`, and
+//!   `ok` is the answer. The holder keeps its copy of the PTY until the
+//!   client sends `started` once the pane runs there: then the pane goes
+//!   without hanging up its program. Without `taken` or `started`, the pane
+//!   goes on, so that a client that fails on the way leaves it running.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -53,8 +54,9 @@ pub trait Host {
     #[cfg(unix)]
     fn give(&self, pid: u32) -> Result<Handoff, String>;
     /// Ends the handoff of the pane running `pid`: taken, the pane goes
-    /// without hanging up its program; else it goes on. The client has been
-    /// answered when it is taken, so a process may end once it let go.
+    /// without hanging up its program; else it goes on. It is taken once
+    /// the client was answered and runs the pane, so a process may end once
+    /// it let go.
     #[cfg(unix)]
     fn settle(&self, pid: u32, taken: bool);
 }
@@ -308,15 +310,17 @@ pub mod client {
         })
     }
 
-    /// A pane its holder stopped for this process, until `confirm` takes it;
-    /// dropped, it goes on with its holder.
-    pub struct Taking {
-        pub handoff: Handoff,
-        stream: UnixStream,
-    }
+    /// A pane its holder stopped for this process, until `confirm`; dropped,
+    /// it goes on with its holder.
+    pub struct Taking(UnixStream);
 
-    /// Asks the process at `socket` for its pane running `pid`.
-    pub fn take(socket: &Path, pid: u32) -> Result<Taking, String> {
+    /// A pane its holder stopped for good, which it goes on with if this is
+    /// dropped before `started`.
+    pub struct Taken(UnixStream);
+
+    /// Asks the process at `socket` for its pane running `pid`: its PTY and
+    /// state, which are the caller's to make ready before `confirm`.
+    pub fn take(socket: &Path, pid: u32) -> Result<(Handoff, Taking), String> {
         let fail = |err: std::io::Error| format!("cannot take {pid} from {}: {err}", socket.display());
         let mut stream = sys::connect(socket).map_err(fail)?;
         stream.write_all(format!("give {pid}\n").as_bytes()).map_err(fail)?;
@@ -338,21 +342,31 @@ pub mod client {
         let replay = bytes.split_off(pending);
         let size = |n: usize| u16::try_from(n).map_err(|_| format!("{} answered {header:?}", socket.display()));
         let handoff = Handoff { master, cols: size(cols)?, rows: size(rows)?, pending: bytes, replay };
-        Ok(Taking { handoff, stream })
+        Ok((handoff, Taking(stream)))
     }
 
     impl Taking {
-        /// Has the holder let the pane go, and gives it once it did.
-        pub fn confirm(self) -> Result<Handoff, String> {
-            let Taking { handoff, mut stream } = self;
+        /// Has the holder stop for good. It keeps its copy of the PTY until
+        /// `Taken::started`, and goes on with the pane if the caller goes
+        /// before that, so what can fail is best made ready before this.
+        pub fn confirm(self) -> Result<Taken, String> {
+            let Taking(mut stream) = self;
             let fail = |err: std::io::Error| format!("the pane's holder did not let it go: {err}");
             stream.write_all(b"taken\n").map_err(fail)?;
             let mut line = Vec::new();
             BufReader::new(&stream).read_until(b'\n', &mut line).map_err(fail)?;
             match line == b"ok\n" {
-                true => Ok(handoff),
+                true => Ok(Taken(stream)),
                 false => Err("the pane's holder went on with it".to_owned()),
             }
+        }
+    }
+
+    impl Taken {
+        /// Tells the holder that the pane runs here, so that it lets go of
+        /// its copy of the PTY.
+        pub fn started(mut self) {
+            let _ = self.0.write_all(b"started\n");
         }
     }
 
@@ -484,7 +498,7 @@ mod sys {
     }
 
     /// Answers `give PID`: the pane's PTY master and state, then `ok` once
-    /// the client took them, before the pane goes.
+    /// the client took them. The pane goes once the client started it.
     pub(super) fn give(stream: &UnixStream, host: &dyn Host, pid: u32) {
         let Handoff { master, cols, rows, pending, replay } = match host.give(pid) {
             Ok(handoff) => handoff,
@@ -498,14 +512,17 @@ mod sys {
         });
         // The client has a copy of its own.
         drop(master);
-        let taken = sent.is_ok() && {
-            let _ = stream.set_read_timeout(Some(TAKING));
+        let _ = stream.set_read_timeout(Some(TAKING));
+        let heard = |expected: &[u8]| {
             let mut line = Vec::new();
-            BufReader::new(stream).read_until(b'\n', &mut line).is_ok() && line == b"taken\n"
+            BufReader::new(stream).read_until(b'\n', &mut line).is_ok() && line == expected
         };
-        // A client gone before it heard `ok` does not use the PTY.
+        let taken = sent.is_ok() && heard(b"taken\n");
+        // A client that goes before it tells that the pane runs there, as one
+        // that failed on the way, leaves it here, where the PTY stayed open.
         let mut writer = stream;
-        host.settle(pid, taken && writer.write_all(b"ok\n").is_ok());
+        let started = taken && writer.write_all(b"ok\n").is_ok() && heard(b"started\n");
+        host.settle(pid, started);
     }
 
     /// Sends `bytes` with a copy of `fd`.
@@ -787,10 +804,40 @@ pub(crate) mod tests {
         let (settled, told) = std::sync::mpsc::channel();
         let (go_on, waiting) = std::sync::mpsc::channel();
         sys::bind(&socket, Gated { settled, go_on: Mutex::new(waiting) }).unwrap();
-        let confirmed = client::take(&socket, 1).unwrap().confirm();
-        assert!(confirmed.is_ok(), "the holder answered before it let go: {:?}", confirmed.err());
+        let (_, taking) = client::take(&socket, 1).unwrap();
+        match taking.confirm() {
+            Ok(taken) => taken.started(),
+            Err(err) => panic!("the holder answered before it let go: {err}"),
+        }
         assert_eq!(told.recv_timeout(Duration::from_secs(10)), Ok(true));
         go_on.send(()).unwrap();
+    }
+
+    /// A client that heard `ok` and goes before it tells that the pane runs
+    /// there, as one that failed to start it, leaves the pane going on with
+    /// its holder and its program running.
+    #[test]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs /bin/sh")]
+    fn a_pane_not_started_goes_on_with_its_holder() {
+        let socket = test_dir("unstarted").join("s.sock");
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "echo ready; while read x; do echo \"got $x $$\"; done"]);
+        let pty = Pty::spawn_command(command, 40, 10, (8, 16), Path::new("/")).unwrap();
+        let io = PaneIo::start(pty, term::Terminal::new(40, 10, 100), || {}).unwrap();
+        let (pid, held) = (io.pty.pid(), io.shared.clone());
+        wait_for_text(&held, "ready");
+        let host = OnePane(Arc::new(Mutex::new(Some(io))));
+        sys::bind(&socket, host.clone()).unwrap();
+        let (handoff, taking) = client::take(&socket, pid).unwrap();
+        let taken = taking.confirm().unwrap();
+        // Its copy of the PTY goes with it.
+        drop((handoff, taken));
+        // Written through the holder, which lets go of its PTY only for good.
+        if let Some(io) = &*host.0.lock() {
+            io.shared.write(b"on\r");
+        }
+        wait_for_text(&held, &format!("got on {pid}"));
+        assert!(host.0.lock().is_some(), "the holder kept the pane");
     }
 
     pub(crate) fn contains(bytes: &[u8], text: &str) -> bool {
@@ -827,27 +874,29 @@ pub(crate) mod tests {
         assert_eq!(client::panes(&socket), Ok(vec![PaneInfo { pid, cols: 40, rows: 10, name, title }]));
         assert_eq!(client::take(&socket, pid + 1).err(), Some("no pane runs it".to_owned()));
 
-        let taking = client::take(&socket, pid).unwrap();
-        assert!(contains(&taking.handoff.replay, "ready"), "the screen comes along");
-        drop(taking);
+        let (handoff, taking) = client::take(&socket, pid).unwrap();
+        assert!(contains(&handoff.replay, "ready"), "the screen comes along");
+        drop((handoff, taking));
         // Not taken, the pane goes on with its holder.
         held.write(b"one\r");
         wait_for_text(&held, &format!("got one {pid}"));
 
-        let taking = client::take(&socket, pid).unwrap();
-        assert_eq!((taking.handoff.cols, taking.handoff.rows), (40, 10));
-        let handoff = taking.confirm().unwrap();
-        // The holder lets the pane go once it answered.
+        let (handoff, taking) = client::take(&socket, pid).unwrap();
+        assert_eq!((handoff.cols, handoff.rows), (40, 10));
+        let pty = Pty::adopt(handoff.master).unwrap();
+        assert_eq!(pty.pid(), pid);
+        let taken = taking.confirm().unwrap();
+        let mut terminal = term::Terminal::new(handoff.cols, handoff.rows, 100);
+        terminal.feed(&handoff.replay);
+        let mut io = PaneIo::start(pty, terminal, || {}).unwrap();
+        taken.started();
+        io.pty.hold();
+        // The holder lets the pane go once it heard that the pane runs here.
         let deadline = Instant::now() + Duration::from_secs(10);
         while host.0.lock().is_some() {
             assert!(Instant::now() < deadline, "the holder did not let the pane go");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let pty = Pty::adopt(handoff.master).unwrap();
-        assert_eq!(pty.pid(), pid);
-        let mut terminal = term::Terminal::new(handoff.cols, handoff.rows, 100);
-        terminal.feed(&handoff.replay);
-        let io = PaneIo::start(pty, terminal, || {}).unwrap();
         io.shared.write(&handoff.pending);
         io.shared.write(b"two\r");
         wait_for_text(&io.shared, &format!("got two {pid}"));
