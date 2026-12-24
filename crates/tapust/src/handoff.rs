@@ -128,6 +128,10 @@ impl Host for Holder {
         Err("tapust relay holds a pane and no layout".to_owned())
     }
 
+    fn tmux(&self, _: u32) -> Result<control::Moving, String> {
+        Err("the pane is in tmux already".to_owned())
+    }
+
     fn panes(&self) -> Vec<PaneInfo> {
         let pane = self.0.pane.lock();
         let info = |io: &PaneIo<Relay>| {

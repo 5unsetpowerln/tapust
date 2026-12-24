@@ -20,6 +20,9 @@
 //!   client sends `started` once the pane runs there: then the pane goes
 //!   without hanging up its program. Without `taken` or `started`, the pane
 //!   goes on, so that a client that fails on the way leaves it running.
+//! - `tmux PID` has tmux run in the pane running PID, as if it had been
+//!   started there, which moves the pane's program into the session it
+//!   makes. It is answered `ok` once the program moved, or `error REASON`.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -59,7 +62,17 @@ pub trait Host {
     /// it let go.
     #[cfg(unix)]
     fn settle(&self, pid: u32, taken: bool);
+    /// Runs tmux in the pane running `pid`, as if it had been started
+    /// there, which moves the pane's program into the session it makes.
+    #[cfg(unix)]
+    fn tmux(&self, pid: u32) -> Result<Moving, String> {
+        Err(format!("this process cannot run tmux in the pane of {pid}"))
+    }
 }
+
+/// Tells once whether a pane's program moved into tmux, or why not.
+#[cfg(unix)]
+pub type Moving = std::sync::mpsc::Receiver<Result<(), String>>;
 
 /// A pane as `list` gives it.
 #[cfg(unix)]
@@ -166,6 +179,11 @@ impl Host for MainThread {
             Ok(())
         });
     }
+
+    #[cfg(unix)]
+    fn tmux(&self, pid: u32) -> Result<Moving, String> {
+        on_main_thread(move |host| host.tmux(pid))
+    }
 }
 
 /// What a request asks.
@@ -176,6 +194,8 @@ enum Request {
     List,
     #[cfg(unix)]
     Give(u32),
+    #[cfg(unix)]
+    Tmux(u32),
 }
 
 fn parse_request(line: &[u8]) -> Option<Request> {
@@ -191,6 +211,10 @@ fn parse_request(line: &[u8]) -> Option<Request> {
     #[cfg(unix)]
     if let Some(pid) = line.strip_prefix(b"give ") {
         return std::str::from_utf8(pid).ok()?.parse().ok().map(Request::Give);
+    }
+    #[cfg(unix)]
+    if let Some(pid) = line.strip_prefix(b"tmux ") {
+        return std::str::from_utf8(pid).ok()?.parse().ok().map(Request::Tmux);
     }
     None
 }
@@ -208,8 +232,17 @@ fn serve(stream: &sys::Stream, host: &dyn Host) {
         Ok(Request::List) => sys::list(stream, host),
         #[cfg(unix)]
         Ok(Request::Give(pid)) => sys::give(stream, host, pid),
+        // The move takes its time on this thread, not on the host's.
+        #[cfg(unix)]
+        Ok(Request::Tmux(pid)) => answer(stream, moved(host.tmux(pid))),
         Err(err) => answer(stream, Err(err)),
     }
+}
+
+/// Waits for the end of a move into tmux.
+#[cfg(unix)]
+fn moved(moving: Result<Moving, String>) -> Result<(), String> {
+    moving?.recv().unwrap_or_else(|_| Err("the pane went before tmux took it".to_owned()))
 }
 
 /// Writes `ok` or `error REASON`.
@@ -308,6 +341,19 @@ pub mod client {
             name: text(fields.next())?,
             title: text(fields.next())?,
         })
+    }
+
+    /// Asks the process at `socket` to run tmux in its pane running `pid`,
+    /// as if it had been started there: Ok once the pane's program moved
+    /// into the session tmux made.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn tmux(socket: &Path, pid: u32) -> Result<(), String> {
+        let fail = |err: std::io::Error| format!("cannot ask {} for tmux: {err}", socket.display());
+        let mut stream = sys::connect(socket).map_err(fail)?;
+        stream.write_all(format!("tmux {pid}\n").as_bytes()).map_err(fail)?;
+        let mut line = Vec::new();
+        BufReader::new(stream).read_until(b'\n', &mut line).map_err(fail)?;
+        if line == b"ok\n" { Ok(()) } else { Err(refusal(&line)) }
     }
 
     /// A pane its holder stopped for this process, until `confirm`; dropped,
@@ -794,6 +840,65 @@ pub(crate) mod tests {
             let _ = self.settled.send(taken);
             let _ = self.go_on.lock().recv();
         }
+    }
+
+    /// A move asked for, and what ends it.
+    type Move = (u32, std::sync::mpsc::Sender<Result<(), String>>);
+
+    /// Tells the test of each move asked for, which ends when the test says.
+    struct Moves(Mutex<std::sync::mpsc::Sender<Move>>);
+
+    impl Host for Moves {
+        fn save_layout(&self, _: &Path) -> Result<(), String> {
+            Err("no layout here".to_owned())
+        }
+
+        fn panes(&self) -> Vec<PaneInfo> {
+            Vec::new()
+        }
+
+        fn give(&self, _: u32) -> Result<Handoff, String> {
+            Err("no panes here".to_owned())
+        }
+
+        fn settle(&self, _: u32, _: bool) {}
+
+        fn tmux(&self, pid: u32) -> Result<Moving, String> {
+            let (ends, moving) = std::sync::mpsc::channel();
+            let _ = self.0.lock().send((pid, ends));
+            Ok(moving)
+        }
+    }
+
+    /// A request for tmux is answered once the move ends: `ok` once the
+    /// program moved, else why not. A host that runs no tmux refuses.
+    #[test]
+    fn tmux_is_answered_once_the_move_ends() {
+        let socket = test_dir("tmux").join("moves.sock");
+        let (asked, moves) = std::sync::mpsc::channel();
+        sys::bind(&socket, Moves(Mutex::new(asked))).unwrap();
+        let ask = |pid: u32| {
+            let (answered, answer) = std::sync::mpsc::channel();
+            let socket = socket.clone();
+            std::thread::spawn(move || answered.send(client::tmux(&socket, pid)));
+            let (asked_for, ends) = moves.recv_timeout(Duration::from_secs(10)).expect("the move asked for");
+            assert_eq!(asked_for, pid);
+            assert!(answer.recv_timeout(Duration::from_millis(200)).is_err(), "answered before the move ended");
+            (ends, answer)
+        };
+        let answered = |answer: std::sync::mpsc::Receiver<Result<(), String>>| answer.recv_timeout(Duration::from_secs(10)).expect("an answer");
+        let (ends, answer) = ask(7);
+        ends.send(Ok(())).unwrap();
+        assert_eq!(answered(answer), Ok(()));
+        let (ends, answer) = ask(8);
+        ends.send(Err("tmux ended:\nno server".to_owned())).unwrap();
+        assert_eq!(answered(answer), Err("tmux ended: no server".to_owned()));
+        let (ends, answer) = ask(9);
+        drop(ends);
+        assert_eq!(answered(answer), Err("the pane went before tmux took it".to_owned()));
+        let refusing = test_dir("no-tmux").join("layouts.sock");
+        sys::bind(&refusing, Layouts::default()).unwrap();
+        assert_eq!(client::tmux(&refusing, 7), Err("this process cannot run tmux in the pane of 7".to_owned()));
     }
 
     /// The client hears `ok` before the holder lets the pane go, so a
