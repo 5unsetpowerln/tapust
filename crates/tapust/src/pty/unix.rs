@@ -1,11 +1,15 @@
 //! The Unix PTY: openpty, a session with the PTY as its controlling
 //! terminal, and an I/O thread that polls the master, an eventfd that wakes
 //! it and a pidfd that reports the child's exit.
+//!
+//! A PTY can be handed over to another holder, in this process or another
+//! one, that got a copy of its master: the process on it goes on, as its
+//! session hangs up only when the last copy of the master closes.
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, OsStr};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -14,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use super::{ChildExit, Feed, OTHER_TERMINALS, PaneIo, Program, READ_BUFFER, Shared, parse_window_name};
 use crate::shell;
@@ -45,8 +49,21 @@ fn login_shell() -> io::Result<PathBuf> {
 /// The controlling side of a PTY with a process on the other side.
 pub struct Pty {
     master: OwnedFd,
-    child: Child,
+    process: Process,
     started: Instant,
+    /// Whether letting the PTY go hangs up its process: not once another
+    /// holder has the master.
+    hang_up: bool,
+}
+
+/// The process on a PTY's other side: the session leader of its slave side.
+enum Process {
+    /// Started by this Pty: tapust's child, whose exit status it waits for.
+    Child(Child),
+    /// Handed over with the PTY: its parent reaps it, so its exit shows on
+    /// `pidfd` but its status is not known.
+    #[cfg_attr(not(test), expect(dead_code, reason = "panes are handed over through the control socket"))]
+    Adopted { pid: libc::pid_t, pidfd: OwnedFd },
 }
 
 impl Pty {
@@ -130,13 +147,21 @@ impl Pty {
         let fd = master.as_raw_fd();
         let flags = cvt(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
         cvt(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
-        Ok(Pty { master, child, started })
+        Ok(Pty { master, process: Process::Child(child), started, hang_up: true })
     }
 
     pub fn resize(&self, cols: u16, rows: u16, cell: (u32, u32)) -> io::Result<()> {
         let size = winsize(cols, rows, cell);
         cvt(unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) })?;
         Ok(())
+    }
+
+    /// A pidfd of the process, which becomes readable when it exits.
+    fn pidfd(&self) -> io::Result<OwnedFd> {
+        match &self.process {
+            Process::Child(child) => pidfd_open(child.id() as libc::pid_t),
+            Process::Adopted { pidfd, .. } => pidfd.try_clone(),
+        }
     }
 
     /// Working directory of the foreground process (tmux 3.6 `osdep_get_cwd`).
@@ -167,18 +192,65 @@ impl Pty {
     }
 }
 
-impl Drop for Pty {
-    fn drop(&mut self) {
-        // Closing the master hangs up the session; SIGHUP covers shells that ignore EOF.
-        let pid = self.child.id() as libc::pid_t;
-        unsafe { libc::kill(pid, libc::SIGHUP) };
-        // A child that has not exited yet is reaped when it does, so it never
-        // stays a zombie for the rest of tapust's life.
-        if let Ok(None) = self.child.try_wait() {
-            let reaper = std::thread::Builder::new().name("pane-reaper".into());
-            let _ = reaper.spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
+/// Handing the PTY over to another holder.
+#[cfg_attr(not(test), expect(dead_code, reason = "panes are handed over through the control socket"))]
+impl Pty {
+    /// Goes on with a PTY whose master another holder handed over, and with
+    /// the process on it, the session leader of its slave side.
+    pub fn adopt(master: OwnedFd) -> io::Result<Pty> {
+        let fd = master.as_raw_fd();
+        cvt(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        let flags = cvt(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
+        cvt(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+        let mut pid: libc::pid_t = 0;
+        cvt(unsafe { libc::ioctl(fd, libc::TIOCGSID, &mut pid) })?;
+        let pidfd = pidfd_open(pid)?;
+        Ok(Pty { master, process: Process::Adopted { pid, pidfd }, started: Instant::now(), hang_up: true })
+    }
+
+    /// The process on the other side, the same whichever holder has the PTY.
+    pub fn pid(&self) -> u32 {
+        match &self.process {
+            Process::Child(child) => child.id(),
+            Process::Adopted { pid, .. } => *pid as u32,
         }
     }
+
+    /// The master, for another holder to get a copy of.
+    pub fn master(&self) -> BorrowedFd<'_> {
+        self.master.as_fd()
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        match &mut self.process {
+            Process::Child(child) => {
+                // Closing the master hangs up the session; SIGHUP covers shells that ignore EOF.
+                let pid = child.id() as libc::pid_t;
+                if self.hang_up {
+                    unsafe { libc::kill(pid, libc::SIGHUP) };
+                }
+                // A child that has not exited yet is reaped when it does, so it never
+                // stays a zombie for the rest of tapust's life, whoever holds its PTY.
+                if let Ok(None) = child.try_wait() {
+                    let reaper = std::thread::Builder::new().name("pane-reaper".into());
+                    let _ = reaper.spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
+                }
+            }
+            // Its parent reaps it. The pidfd cannot reach a process that took the pid after it.
+            Process::Adopted { pidfd, .. } if self.hang_up => unsafe {
+                let info = std::ptr::null::<libc::siginfo_t>();
+                libc::syscall(libc::SYS_pidfd_send_signal, pidfd.as_raw_fd(), libc::SIGHUP, info, 0);
+            },
+            Process::Adopted { .. } => {}
+        }
+    }
+}
+
+fn pidfd_open(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    let fd = cvt(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int)?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// The PTY's master as writers and the I/O thread use it, and the eventfd
@@ -216,9 +288,6 @@ impl<T: Feed> PaneIo<T> {
     /// terminal becomes dirty or the process exits.
     pub fn start(pty: Pty, term: T, notify: impl Fn() + Send + 'static) -> io::Result<PaneIo<T>> {
         let wake = cvt(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
-        let pid = pty.child.id() as libc::pid_t;
-        let pidfd = cvt(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int)?;
-        let child = (unsafe { OwnedFd::from_raw_fd(pidfd) }, pty.started);
         let shared = Arc::new(Shared {
             term: Mutex::new(term),
             dirty: AtomicBool::new(false),
@@ -228,16 +297,57 @@ impl<T: Feed> PaneIo<T> {
             pending: Mutex::new(VecDeque::new()),
             port: Port { master: pty.master.as_raw_fd(), wake: unsafe { OwnedFd::from_raw_fd(wake) } },
         });
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let (shared, stop) = (shared.clone(), stop.clone());
-            std::thread::Builder::new().name("pane-io".into()).spawn(move || io_loop(&shared, &stop, child, notify))?
-        };
-        Ok(PaneIo { pty, shared, thread: Some(thread), stop })
+        let mut io = PaneIo { pty, shared, thread: None, stop: Arc::new(AtomicBool::new(false)) };
+        io.resume(notify)?;
+        Ok(io)
+    }
+
+    /// Starts the I/O thread again after `pause`.
+    pub fn resume(&mut self, notify: impl Fn() + Send + 'static) -> io::Result<()> {
+        if self.thread.is_some() {
+            return Ok(());
+        }
+        let child = matches!(self.pty.process, Process::Child(_));
+        let watch = ExitWatch { pidfd: self.pty.pidfd()?, started: self.pty.started, child };
+        self.stop.store(false, Ordering::Release);
+        let (shared, stop) = (self.shared.clone(), self.stop.clone());
+        let thread = std::thread::Builder::new().name("pane-io".into());
+        self.thread = Some(thread.spawn(move || io_loop(&shared, &stop, watch, notify))?);
+        Ok(())
     }
 }
 
-fn io_loop<T: Feed>(shared: &Shared<T>, stop: &AtomicBool, (pidfd, started): (OwnedFd, Instant), notify: impl Fn()) {
+/// Handing the PTY over to another holder.
+#[cfg_attr(not(test), expect(dead_code, reason = "panes are handed over through the control socket"))]
+impl<T: Feed> PaneIo<T> {
+    /// Stops the I/O thread once the output it read is in the terminal: the
+    /// PTY keeps the rest for whoever reads it next.
+    pub fn pause(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.shared.port.wake();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    /// Lets the PTY go without hanging up its process, once another holder
+    /// has a copy of the master. tapust's own child is still reaped when it
+    /// exits.
+    pub fn release(mut self) {
+        self.pause();
+        self.pty.hang_up = false;
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "panes are handed over through the control socket"))]
+impl<T> Shared<T> {
+    /// The input not written to the PTY yet, for the next holder to write.
+    pub fn pending_input(&self) -> Vec<u8> {
+        self.pending.lock().iter().copied().collect()
+    }
+}
+
+fn io_loop<T: Feed>(shared: &Shared<T>, stop: &AtomicBool, watch: ExitWatch, notify: impl Fn()) {
     let mut buf = vec![0u8; READ_BUFFER].into_boxed_slice();
     let mut filled = 0;
     let mut scratch: Vec<u8> = Vec::new();
@@ -258,7 +368,7 @@ fn io_loop<T: Feed>(shared: &Shared<T>, stop: &AtomicBool, (pidfd, started): (Ow
                 revents: 0,
             },
             libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: if watching { pidfd.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if watching { watch.pidfd.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
         ];
         // While output waits behind a busy lock, wake up soon to retry it.
         let timeout = if filled > 0 { 1 } else { -1 };
@@ -299,26 +409,14 @@ fn io_loop<T: Feed>(shared: &Shared<T>, stop: &AtomicBool, (pidfd, started): (Ow
                 if filled == 0 {
                     break;
                 }
-                let mut term = match shared.term.try_lock() {
+                let term = match shared.term.try_lock() {
                     Some(term) => term,
                     // The renderer holds the lock: keep reading until the buffer is full.
                     None if filled < buf.len() && !eof => break,
                     None => shared.term.lock(),
                 };
-                term.feed(&buf[..filled]);
-                let replies = term.take_replies();
-                let news = term.take_news();
-                drop(term);
+                parse(shared, term, &buf[..filled], &notify);
                 filled = 0;
-                if let Some(replies) = replies {
-                    shared.write(&replies);
-                }
-                // Output the renderer has not drawn yet already woke the
-                // application, but news after that waking needs another.
-                let news = news && !shared.news.swap(true, Ordering::AcqRel);
-                if !shared.dirty.swap(true, Ordering::AcqRel) || news {
-                    notify();
-                }
                 if eof || !got_data || shared.want_lock.load(Ordering::Acquire) {
                     break;
                 }
@@ -327,7 +425,7 @@ fn io_loop<T: Feed>(shared: &Shared<T>, stop: &AtomicBool, (pidfd, started): (Ow
         // The child wrote its last output before it exited, so the read
         // above got it when both were ready.
         if fds[2].revents & libc::POLLIN != 0 {
-            match child_exit(&pidfd, started) {
+            match watch.status() {
                 Ok(e) => exit = Some(e),
                 Err(err) => {
                     eprintln!("tapust: cannot wait for the child process: {err}");
@@ -345,20 +443,63 @@ fn io_loop<T: Feed>(shared: &Shared<T>, stop: &AtomicBool, (pidfd, started): (Ow
             break;
         }
     }
+    // What was read goes into the terminal before the thread ends, so that
+    // a PTY handed over goes on from where the terminal stopped.
+    if filled > 0 {
+        parse(shared, shared.term.lock(), &buf[..filled], &notify);
+    }
+    if let Some(exit) = exit {
+        let _ = shared.exited.set(exit);
+        notify();
+    }
 }
 
-/// How the child behind `pidfd` exited, as libxev's process watcher reports
-/// it (the siginfo status). WNOWAIT leaves the child for Pty's drop to reap.
-fn child_exit(pidfd: &OwnedFd, started: Instant) -> io::Result<ChildExit> {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let options = libc::WEXITED | libc::WNOWAIT;
-    while unsafe { libc::waitid(libc::P_PIDFD, pidfd.as_raw_fd() as libc::id_t, &mut info, options) } == -1 {
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
+/// Parses `bytes` into `term`, writes its replies and tells the application.
+fn parse<T: Feed>(shared: &Shared<T>, mut term: MutexGuard<'_, T>, bytes: &[u8], notify: &impl Fn()) {
+    term.feed(bytes);
+    let replies = term.take_replies();
+    let news = term.take_news();
+    drop(term);
+    if let Some(replies) = replies {
+        shared.write(&replies);
     }
-    Ok(ChildExit { code: unsafe { info.si_status() } as u32, runtime: started.elapsed() })
+    // Output the renderer has not drawn yet already woke the
+    // application, but news after that waking needs another.
+    let news = news && !shared.news.swap(true, Ordering::AcqRel);
+    if !shared.dirty.swap(true, Ordering::AcqRel) || news {
+        notify();
+    }
+}
+
+/// What tells the I/O thread how the process exited.
+struct ExitWatch {
+    /// Readable once the process exited.
+    pidfd: OwnedFd,
+    started: Instant,
+    /// The process is tapust's child, whose exit status it can wait for.
+    child: bool,
+}
+
+impl ExitWatch {
+    /// How the process exited, as libxev's process watcher reports it (the
+    /// siginfo status). WNOWAIT leaves the child for Pty's drop to reap. A
+    /// process that is not tapust's child reports 0: its status goes to its
+    /// parent.
+    fn status(&self) -> io::Result<ChildExit> {
+        let runtime = self.started.elapsed();
+        if !self.child {
+            return Ok(ChildExit { code: 0, runtime });
+        }
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let options = libc::WEXITED | libc::WNOWAIT;
+        while unsafe { libc::waitid(libc::P_PIDFD, self.pidfd.as_raw_fd() as libc::id_t, &mut info, options) } == -1 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        Ok(ChildExit { code: unsafe { info.si_status() } as u32, runtime })
+    }
 }
 
 #[cfg(test)]
@@ -388,7 +529,11 @@ mod tests {
     fn start(script: &str) -> (PaneIo<Recorder>, mpsc::Receiver<()>) {
         let mut command = Command::new("/bin/sh");
         command.arg("-c").arg(script);
-        let pty = Pty::spawn_command(command, 80, 24, (8, 16), Path::new("/")).unwrap();
+        record(Pty::spawn_command(command, 80, 24, (8, 16), Path::new("/")).unwrap())
+    }
+
+    /// Reads `pty` into a recorder.
+    fn record(pty: Pty) -> (PaneIo<Recorder>, mpsc::Receiver<()>) {
         let (tx, rx) = mpsc::channel();
         let io = PaneIo::start(pty, Recorder::default(), move || {
             let _ = tx.send(());
@@ -411,6 +556,61 @@ mod tests {
             assert!(!left.is_zero(), "timed out: {:?}", String::from_utf8_lossy(&io.shared.term.lock().0));
             let _ = rx.recv_timeout(left.min(Duration::from_millis(100)));
         }
+    }
+
+    /// The pane stops while output it read waits for the lock the renderer
+    /// holds, and lets its PTY go. The next holder goes on with the same
+    /// process, and between them the two read all its output once, in order.
+    #[test]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs /bin/sh")]
+    fn a_released_pty_goes_on_with_the_next_holder() {
+        let (mut io, rx) = start("seq 1 3000; read x; seq 3001 6000; read x");
+        wait_for(&io, &rx, |out, _| out.ends_with(b"3000\r\n"));
+        let term = io.shared.term.lock();
+        io.shared.write(b"go\r");
+        std::thread::sleep(Duration::from_millis(100));
+        io.stop.store(true, Ordering::Release);
+        io.shared.port.wake();
+        std::thread::sleep(Duration::from_millis(50));
+        drop(term);
+        io.pause();
+        let pid = io.pty.pid();
+        let master = io.pty.master().try_clone_to_owned().unwrap();
+        let pending = io.shared.pending_input();
+        let first = String::from_utf8(std::mem::take(&mut io.shared.term.lock().0)).unwrap();
+        let pidfd = io.pty.pidfd().unwrap();
+        io.release();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut exited = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut exited, 1, 0) }, 0, "the process hung up");
+
+        let pty = Pty::adopt(master).unwrap();
+        assert_eq!(pty.pid(), pid);
+        let (io, rx) = record(pty);
+        io.shared.write(&pending);
+        io.shared.write(b"\r");
+        let rest = wait_for(&io, &rx, |_, exited| exited);
+        let lines = |from: u32, to: u32| (from..=to).map(|n| format!("{n}\r\n")).collect::<String>();
+        assert_eq!(first + &rest, lines(1, 3000) + "go\r\n" + &lines(3001, 6000) + "\r\n");
+    }
+
+    /// The next holder hangs up the process when it lets the PTY go, even
+    /// while another copy of the master keeps the PTY open.
+    #[test]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs /bin/sh")]
+    fn an_adopted_pty_hangs_up_its_process() {
+        let (mut io, rx) = start("echo ready; read x");
+        wait_for(&io, &rx, |out, _| out.ends_with(b"ready\r\n"));
+        io.pause();
+        let master = io.pty.master().try_clone_to_owned().unwrap();
+        let spare = master.try_clone().unwrap();
+        let pidfd = io.pty.pidfd().unwrap();
+        io.release();
+        let (io, _rx) = record(Pty::adopt(master).unwrap());
+        drop(io);
+        let mut exited = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut exited, 1, 10_000) }, 1, "the process did not end");
+        drop(spare);
     }
 
     #[test]
