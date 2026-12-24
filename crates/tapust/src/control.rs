@@ -16,8 +16,9 @@
 //!   of the PTY master of the pane running PID, then the PENDING bytes of
 //!   input not written to the PTY yet and the REPLAY bytes of the
 //!   terminal's state. The pane stops until the client sends `taken`: then
-//!   it goes without hanging up its program, and `ok` is the answer.
-//!   Without `taken`, the pane goes on.
+//!   `ok` is the answer, and the pane goes without hanging up its program.
+//!   Without `taken`, or when the answer cannot be written, the pane goes
+//!   on.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -52,7 +53,8 @@ pub trait Host {
     #[cfg(unix)]
     fn give(&self, pid: u32) -> Result<Handoff, String>;
     /// Ends the handoff of the pane running `pid`: taken, the pane goes
-    /// without hanging up its program; else it goes on.
+    /// without hanging up its program; else it goes on. The client has been
+    /// answered when it is taken, so a process may end once it let go.
     #[cfg(unix)]
     fn settle(&self, pid: u32, taken: bool);
 }
@@ -475,7 +477,7 @@ mod sys {
     }
 
     /// Answers `give PID`: the pane's PTY master and state, then `ok` once
-    /// the client took them and the pane went.
+    /// the client took them, before the pane goes.
     pub(super) fn give(stream: &UnixStream, host: &dyn Host, pid: u32) {
         let Handoff { master, cols, rows, pending, replay } = match host.give(pid) {
             Ok(handoff) => handoff,
@@ -494,10 +496,9 @@ mod sys {
             let mut line = Vec::new();
             BufReader::new(stream).read_until(b'\n', &mut line).is_ok() && line == b"taken\n"
         };
-        host.settle(pid, taken);
-        if taken {
-            answer(stream, Ok(()));
-        }
+        // A client gone before it heard `ok` does not use the PTY.
+        let mut writer = stream;
+        host.settle(pid, taken && writer.write_all(b"ok\n").is_ok());
     }
 
     /// Sends `bytes` with a copy of `fd`.
@@ -744,6 +745,47 @@ mod tests {
         }
     }
 
+    /// A holder that waits in `settle` until the test lets it go on, and
+    /// tells the test what it settled.
+    struct Gated {
+        settled: std::sync::mpsc::Sender<bool>,
+        go_on: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Host for Gated {
+        fn save_layout(&self, _: &Path) -> Result<(), String> {
+            Err("no layout here".to_owned())
+        }
+
+        fn panes(&self) -> Vec<PaneInfo> {
+            Vec::new()
+        }
+
+        fn give(&self, _: u32) -> Result<Handoff, String> {
+            let master = std::fs::File::open("/dev/null").map_err(|err| err.to_string())?.into();
+            Ok(Handoff { master, cols: 80, rows: 24, pending: Vec::new(), replay: Vec::new() })
+        }
+
+        fn settle(&self, _: u32, taken: bool) {
+            let _ = self.settled.send(taken);
+            let _ = self.go_on.lock().recv();
+        }
+    }
+
+    /// The client hears `ok` before the holder lets the pane go, so a
+    /// holder that ends once it let go has answered.
+    #[test]
+    fn a_handoff_is_answered_before_the_pane_goes() {
+        let socket = test_dir("answered").join("gated.sock");
+        let (settled, told) = std::sync::mpsc::channel();
+        let (go_on, waiting) = std::sync::mpsc::channel();
+        sys::bind(&socket, Gated { settled, go_on: Mutex::new(waiting) }).unwrap();
+        let confirmed = client::take(&socket, 1).unwrap().confirm();
+        assert!(confirmed.is_ok(), "the holder answered before it let go: {:?}", confirmed.err());
+        assert_eq!(told.recv_timeout(Duration::from_secs(10)), Ok(true));
+        go_on.send(()).unwrap();
+    }
+
     fn contains(bytes: &[u8], text: &str) -> bool {
         bytes.windows(text.len()).any(|w| w == text.as_bytes())
     }
@@ -788,7 +830,12 @@ mod tests {
         let taking = client::take(&socket, pid).unwrap();
         assert_eq!((taking.handoff.cols, taking.handoff.rows), (40, 10));
         let handoff = taking.confirm().unwrap();
-        assert!(host.0.lock().is_none(), "the holder let the pane go");
+        // The holder lets the pane go once it answered.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while host.0.lock().is_some() {
+            assert!(Instant::now() < deadline, "the holder did not let the pane go");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let pty = Pty::adopt(handoff.master).unwrap();
         assert_eq!(pty.pid(), pid);
         let mut terminal = term::Terminal::new(handoff.cols, handoff.rows, 100);
