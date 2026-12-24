@@ -1,10 +1,10 @@
 //! Moving panes between the processes that hold them, for working on a
 //! pane from elsewhere, as over ssh in tmux: `tapust panes` lists the panes
-//! of this user's tapust processes, and `tapust take PID` in a tmux pane
-//! goes on there with the pane running PID. tmux cannot run a program
-//! started outside it, so `tapust take` holds the pane's PTY and relays
-//! between it and the tmux pane. It answers on a socket of its own as
-//! tapust does, so that the pane can move on from there.
+//! of this user's tapust processes. tmux cannot run a program started
+//! outside it, so `tapust relay PID` in a tmux pane holds the PTY of the
+//! pane running PID and relays between it and the tmux pane. It answers on
+//! a socket of its own as tapust does, so that the pane can move on from
+//! there.
 
 use std::borrow::Borrow;
 use std::fs::File;
@@ -46,12 +46,9 @@ fn lines_in(dir: &Path) -> Vec<String> {
     panes.iter().map(line).collect()
 }
 
-/// Goes on with the pane running `pid` in the tmux pane this runs in, until
-/// its program ends, another process takes it, or the tmux pane goes.
-pub fn take(pid: u32) -> Result<(), String> {
-    if std::env::var_os("TMUX").is_none() {
-        return Err("tapust take runs in a tmux pane".to_owned());
-    }
+/// Goes on with the pane running `pid` in the terminal this runs in, until
+/// its program ends, another process takes it, or the terminal goes.
+pub fn relay_pane(pid: u32) -> Result<(), String> {
     relay(&holder_of(&client::dir()?, pid)?, pid)
 }
 
@@ -128,7 +125,7 @@ struct Holder(Arc<Holding>);
 
 impl Host for Holder {
     fn save_layout(&self, _: &Path) -> Result<(), String> {
-        Err("tapust take holds a pane and no layout".to_owned())
+        Err("tapust relay holds a pane and no layout".to_owned())
     }
 
     fn panes(&self) -> Vec<PaneInfo> {
@@ -168,7 +165,7 @@ impl Host for Holder {
 /// between it and the terminal here until the pane goes.
 fn relay(socket: &Path, pid: u32) -> Result<(), String> {
     let fail = |err: std::io::Error| format!("cannot relay: {err}");
-    let (cols, rows, cell) = size().map_err(|err| format!("tapust take runs in a terminal: {err}"))?;
+    let (cols, rows, cell) = size().map_err(|err| format!("tapust relay runs in a terminal: {err}"))?;
     let (handoff, taking) = client::take(socket, pid)?;
     // What can fail is made ready before the holder stops for good, so that
     // a failure leaves the pane running with it.
@@ -410,15 +407,15 @@ mod tests {
     }
 
     impl Tmux {
-        /// Starts a session `t` of one pane, which runs `tapust take pid`
+        /// Starts a session `t` of one pane, which runs `tapust relay pid`
         /// with the sockets in `runtime`.
-        fn take(socket: PathBuf, runtime: &Path, pid: u32) -> Tmux {
+        fn relaying(socket: PathBuf, runtime: &Path, pid: u32) -> Tmux {
             let tmux = Tmux { socket };
             let exe = std::env::current_exe().expect("the test binary");
             let mut command = tmux.command();
             command.env("XDG_RUNTIME_DIR", runtime).env("TAPUST_TEST_TAKE", pid.to_string()).env_remove(control::ENV);
             command.args(["new-session", "-d", "-s", "t", "-x", "100", "-y", "30", "--"]).arg(exe);
-            command.args(["--exact", "handoff::tests::take_in_a_tmux_pane", "--ignored", "--nocapture", "--test-threads=1"]);
+            command.args(["--exact", "handoff::tests::relay_in_a_tmux_pane", "--ignored", "--nocapture", "--test-threads=1"]);
             assert!(command.status().expect("tmux runs").success(), "tmux started");
             tmux
         }
@@ -458,18 +455,18 @@ mod tests {
         }
     }
 
-    /// `tapust take` as the tmux tests run it in their panes.
+    /// `tapust relay` as the tmux tests run it in their panes.
     #[test]
     #[ignore = "the tmux tests run it in a pane"]
-    fn take_in_a_tmux_pane() {
+    fn relay_in_a_tmux_pane() {
         let pid = std::env::var("TAPUST_TEST_TAKE").expect("the pid to take").parse().expect("a pid");
-        take(pid).expect("tapust take");
+        relay_pane(pid).expect("tapust relay");
     }
 
     /// A pane goes on in a tmux pane with its screen: what is typed there
     /// reaches its program, and so does the pane's new size. Another process
     /// takes it from there; back in tmux, its program ends, and so does
-    /// `tapust take`.
+    /// `tapust relay`.
     #[test]
     #[cfg_attr(not(feature = "external-tests"), ignore = "runs tmux and /bin/sh")]
     fn a_pane_goes_on_in_tmux() {
@@ -485,7 +482,7 @@ mod tests {
         shared.write(b"for i in $(seq 30); do echo line $i of the pane; done\r");
         wait_for_text(&shared, "line 30 of the pane");
 
-        let tmux = Tmux::take(dir.join("tmux.sock"), &runtime, pid);
+        let tmux = Tmux::relaying(dir.join("tmux.sock"), &runtime, pid);
         tmux.wait_for("line 30 of the pane");
         wait_until("the holder letting the pane go", || holder.0.lock().is_none());
         tmux.run(&["send-keys", "-t", "t", "echo typed $$", "Enter"]);
@@ -499,7 +496,7 @@ mod tests {
         let listed: Vec<_> = client::panes(relay).unwrap().into_iter().map(|p| (p.pid, p.cols, p.rows, p.name)).collect();
         assert_eq!(listed, [(pid, 90, 25, "sh".to_owned())]);
 
-        // Another process takes the pane from tmux, and tapust take ends.
+        // Another process takes the pane from tmux, and tapust relay ends.
         let (handoff, taking) = client::take(relay, pid).unwrap();
         let pty = Pty::adopt(handoff.master).unwrap();
         assert_eq!(pty.pid(), pid);
@@ -517,14 +514,14 @@ mod tests {
         taken.started();
         io.pty.hold();
         wait_until("tmux ending", || !tmux.run(&["has-session"]));
-        assert!(!relay.exists(), "tapust take removed its socket");
+        assert!(!relay.exists(), "tapust relay removed its socket");
         io.shared.write(&handoff.pending);
         io.shared.write(b"echo back $$\r");
         wait_for_text(&io.shared, &format!("back {pid}"));
 
-        // Back in tmux, its program ends, and so does tapust take.
+        // Back in tmux, its program ends, and so does tapust relay.
         *holder.0.lock() = Some(io);
-        let tmux = Tmux::take(dir.join("tmux2.sock"), &runtime, pid);
+        let tmux = Tmux::relaying(dir.join("tmux2.sock"), &runtime, pid);
         tmux.wait_for(&format!("back {pid}"));
         tmux.run(&["send-keys", "-t", "t", "exit", "Enter"]);
         let mut ended = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
