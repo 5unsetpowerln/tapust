@@ -1,10 +1,23 @@
 //! Moving panes between the processes that hold them, for working on a
 //! pane from elsewhere, as over ssh in tmux: `tapust panes` lists the panes
-//! of this user's tapust processes.
+//! of this user's tapust processes, and `tapust take PID` in a tmux pane
+//! goes on there with the pane running PID. tmux cannot run a program
+//! started outside it, so `tapust take` holds the pane's PTY and relays
+//! between it and the tmux pane. It answers on a socket of its own as
+//! tapust does, so that the pane can move on from there.
 
-use std::path::Path;
+use std::borrow::Borrow;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, FromRawFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, mpsc};
 
-use crate::control::client;
+use parking_lot::Mutex;
+
+use crate::control::{self, Host, PaneInfo, client};
+use crate::pty::{Feed, Handoff, PaneIo, Pty};
 
 /// Prints the panes of this user's processes that hold panes, one a line.
 pub fn list() -> Result<(), String> {
@@ -33,13 +46,300 @@ fn lines_in(dir: &Path) -> Vec<String> {
     panes.iter().map(line).collect()
 }
 
+/// Goes on with the pane running `pid` in the tmux pane this runs in, until
+/// its program ends, another process takes it, or the tmux pane goes.
+pub fn take(pid: u32) -> Result<(), String> {
+    if std::env::var_os("TMUX").is_none() {
+        return Err("tapust take runs in a tmux pane".to_owned());
+    }
+    relay(&holder_of(&client::dir()?, pid)?, pid)
+}
+
+/// The socket in `dir` of the process that holds the pane running `pid`.
+fn holder_of(dir: &Path, pid: u32) -> Result<PathBuf, String> {
+    let holds = |socket: &PathBuf| client::panes(socket).is_ok_and(|panes| panes.iter().any(|pane| pane.pid == pid));
+    let holder = client::sockets_in(dir).into_iter().find(holds);
+    holder.ok_or_else(|| format!("no pane runs {pid}; tapust panes lists the panes"))
+}
+
+/// What the relay's main thread hears of.
+enum Event {
+    /// The pane's I/O thread has news, which may be that the program ended.
+    News,
+    /// The terminal here changed its size.
+    Resized,
+    /// The terminal here is gone, or the relay was asked to stop.
+    Closed,
+    /// Another process took the pane.
+    Taken,
+}
+
+/// The program's output, which goes as it is to the terminal here, which
+/// answers the program's queries itself, and into a terminal of the
+/// relay's own, whose state another holder gets.
+struct Relay {
+    term: term::Terminal,
+    out: File,
+}
+
+impl Feed for Relay {
+    fn feed(&mut self, bytes: &[u8]) {
+        self.term.feed(bytes);
+        // A terminal that is gone is heard of from its input.
+        let _ = self.out.write_all(bytes);
+    }
+
+    fn take_replies(&mut self) -> Option<Vec<u8>> {
+        let _ = self.term.take_replies();
+        None
+    }
+
+    fn take_news(&mut self) -> bool {
+        let _ = self.term.take_news();
+        false
+    }
+}
+
+impl Borrow<term::Terminal> for Relay {
+    fn borrow(&self) -> &term::Terminal {
+        &self.term
+    }
+}
+
+/// The pane the relay holds until another process takes it, and what tells
+/// the relay's main thread.
+struct Holding {
+    pane: Mutex<Option<PaneIo<Relay>>>,
+    events: mpsc::Sender<Event>,
+}
+
+impl Holding {
+    /// What the pane's I/O thread runs when it has news.
+    fn notify(&self) -> impl Fn() + Send + 'static {
+        let events = self.events.clone();
+        move || {
+            let _ = events.send(Event::News);
+        }
+    }
+}
+
+/// The relay's answers to the requests of its socket.
+struct Holder(Arc<Holding>);
+
+impl Host for Holder {
+    fn save_layout(&self, _: &Path) -> Result<(), String> {
+        Err("tapust take holds a pane and no layout".to_owned())
+    }
+
+    fn panes(&self) -> Vec<PaneInfo> {
+        let pane = self.0.pane.lock();
+        let info = |io: &PaneIo<Relay>| {
+            let relay = io.shared.term.lock();
+            let (cols, rows, title) = (relay.term.cols(), relay.term.rows(), relay.term.title().to_owned());
+            PaneInfo { pid: io.pty.pid(), cols, rows, name: io.pty.foreground_name().unwrap_or_default(), title }
+        };
+        pane.iter().map(info).collect()
+    }
+
+    fn give(&self, pid: u32) -> Result<Handoff, String> {
+        let mut pane = self.0.pane.lock();
+        let io = pane.as_mut().filter(|io| io.pty.pid() == pid).ok_or_else(|| format!("no pane runs {pid}"))?;
+        io.hand_over().map_err(|err| format!("cannot hand the pane over: {err}"))
+    }
+
+    fn settle(&self, pid: u32, taken: bool) {
+        let mut pane = self.0.pane.lock();
+        let Some(mut io) = pane.take_if(|io| io.pty.pid() == pid) else {
+            return;
+        };
+        if taken {
+            io.release();
+            let _ = self.0.events.send(Event::Taken);
+        } else if let Err(err) = io.resume(self.0.notify()) {
+            eprintln!("tapust: cannot go on with the pane: {err}");
+            let _ = self.0.events.send(Event::Closed);
+        } else {
+            *pane = Some(io);
+        }
+    }
+}
+
+/// Takes the pane running `pid` from the process at `socket`, and relays
+/// between it and the terminal here until the pane goes.
+fn relay(socket: &Path, pid: u32) -> Result<(), String> {
+    let fail = |err: std::io::Error| format!("cannot relay: {err}");
+    let (cols, rows, cell) = size().map_err(|err| format!("tapust take runs in a terminal: {err}"))?;
+    let taking = client::take(socket, pid)?;
+    // The pane's state at the size here, which the terminal here shows first.
+    let scrollback = crate::config::Config::default().scrollback_lines;
+    let mut term = term::Terminal::new(taking.handoff.cols, taking.handoff.rows, scrollback);
+    term.feed(&taking.handoff.replay);
+    term.resize(cols, rows);
+    let screen = term.replay();
+    let Handoff { master, pending, .. } = taking.confirm()?;
+    // The program is the relay's from here, hung up if the relay goes.
+    let pty = Pty::adopt(master).map_err(fail)?;
+    let mut out = File::from(std::io::stdout().as_fd().try_clone_to_owned().map_err(fail)?);
+    let raw = Raw::enter().map_err(fail)?;
+    out.write_all(&screen).map_err(fail)?;
+    pty.resize(cols, rows, cell).map_err(fail)?;
+    let (events, heard) = mpsc::channel();
+    let holding = Arc::new(Holding { pane: Mutex::new(None), events });
+    let relay = Relay { term, out: out.try_clone().map_err(fail)? };
+    let io = PaneIo::start(pty, relay, holding.notify()).map_err(fail)?;
+    io.shared.write(&pending);
+    *holding.pane.lock() = Some(io);
+    control::listen_threaded(Holder(holding.clone()))?;
+    hear_signals(holding.events.clone()).map_err(fail)?;
+    let input = holding.clone();
+    std::thread::Builder::new().name("input".into()).spawn(move || relay_input(&input)).map_err(fail)?;
+    let taken = loop {
+        match heard.recv() {
+            Ok(Event::News) => {
+                if holding.pane.lock().as_ref().is_some_and(|io| io.shared.exited.get().is_some()) {
+                    break false;
+                }
+            }
+            Ok(Event::Resized) => {
+                if let (Some(io), Ok((cols, rows, cell))) = (&*holding.pane.lock(), size()) {
+                    io.shared.term.lock().term.resize(cols, rows);
+                    let _ = io.pty.resize(cols, rows, cell);
+                }
+            }
+            Ok(Event::Taken) => break true,
+            Ok(Event::Closed) | Err(_) => break false,
+        }
+    };
+    control::remove();
+    // A program still here is hung up.
+    drop(holding.pane.lock().take());
+    if taken {
+        // The pane goes on elsewhere: the terminal here leaves its modes.
+        let _ = out.write_all(b"\x1b[?1049l\x1bc");
+    }
+    drop(raw);
+    Ok(())
+}
+
+/// Writes what is typed here to the program, until the terminal here is
+/// gone or another process took the pane.
+fn relay_input(holding: &Holding) {
+    let mut input = std::io::stdin().lock();
+    let mut bytes = [0u8; 4096];
+    loop {
+        let n = match input.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        match &*holding.pane.lock() {
+            Some(io) => io.shared.write(&bytes[..n]),
+            None => return,
+        }
+    }
+    let _ = holding.events.send(Event::Closed);
+}
+
+/// The size of the terminal here: its cells, and the pixels of a cell.
+fn size() -> std::io::Result<(u16, u16, (u32, u32))> {
+    // SAFETY: plain data, which TIOCGWINSZ fills.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: the process's standard input, and a winsize to fill.
+    if unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut size) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let (cols, rows) = (size.ws_col.max(1), size.ws_row.max(1));
+    Ok((cols, rows, (u32::from(size.ws_xpixel / cols), u32::from(size.ws_ypixel / rows))))
+}
+
+/// The terminal here in raw mode until dropped: the keys go to the program
+/// as they are typed, and its output comes out as it is.
+struct Raw(libc::termios);
+
+impl Raw {
+    fn enter() -> std::io::Result<Raw> {
+        // SAFETY: plain data, which tcgetattr fills.
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: the process's standard input, and a termios to fill.
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut raw = saved;
+        // SAFETY: a termios to change.
+        unsafe { libc::cfmakeraw(&mut raw) };
+        // SAFETY: the process's standard input, and the mode to set.
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Raw(saved))
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        // SAFETY: the mode saved from the same terminal.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &self.0) };
+    }
+}
+
+/// The writing end of the pipe that tells of the relay's signals, for the
+/// handler.
+static SIGNALLED: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(signal: libc::c_int) {
+    let byte: u8 = if signal == libc::SIGWINCH { b'w' } else { b'q' };
+    let fd = SIGNALLED.load(Ordering::Relaxed);
+    // SAFETY: write is async-signal-safe, and the pipe does not block.
+    unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+}
+
+/// Tells `events` when the terminal here changes its size, and when the
+/// relay is asked to stop: SIGHUP as the terminal goes, or SIGTERM.
+fn hear_signals(events: mpsc::Sender<Event>) -> std::io::Result<()> {
+    let mut fds = [0; 2];
+    // SAFETY: two descriptors for the pipe, closed on exec.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the pipe's reading end, owned from here on.
+    let mut read = unsafe { File::from_raw_fd(fds[0]) };
+    // SAFETY: the pipe's writing end, which the handler must not wait on.
+    unsafe { libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK) };
+    SIGNALLED.store(fds[1], Ordering::Relaxed);
+    for signal in [libc::SIGWINCH, libc::SIGHUP, libc::SIGTERM] {
+        // SAFETY: plain data: an empty mask, and no flags but those set below.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // Reading the terminal goes on after a resize.
+        action.sa_flags = libc::SA_RESTART;
+        // SAFETY: a handler that only writes to the pipe.
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    std::thread::Builder::new().name("signals".into()).spawn(move || {
+        let mut bytes = [0u8; 64];
+        while let Ok(n @ 1..) = read.read(&mut bytes) {
+            for byte in &bytes[..n] {
+                let event = if *byte == b'w' { Event::Resized } else { Event::Closed };
+                if events.send(event).is_err() {
+                    return;
+                }
+            }
+        }
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::control::{Host, PaneInfo};
-    use crate::pty::Handoff;
+    use crate::control::tests::{OnePane, contains, wait_for_text};
 
     /// Panes to list, which it does not give.
     struct Fixed(Vec<PaneInfo>);
@@ -83,5 +383,133 @@ mod tests {
                 "300      80x24     vim             notes.md",
             ]
         );
+    }
+
+    /// tmux with a server of the test's own at `socket`, which it ends when
+    /// dropped. TMUX is left out, so that the tmux the tests may run in is
+    /// never asked.
+    struct Tmux {
+        socket: PathBuf,
+    }
+
+    impl Tmux {
+        /// Starts a session `t` of one pane, which runs `tapust take pid`
+        /// with the sockets in `runtime`.
+        fn take(socket: PathBuf, runtime: &Path, pid: u32) -> Tmux {
+            let tmux = Tmux { socket };
+            let exe = std::env::current_exe().expect("the test binary");
+            let mut command = tmux.command();
+            command.env("XDG_RUNTIME_DIR", runtime).env("TAPUST_TEST_TAKE", pid.to_string()).env_remove(control::ENV);
+            command.args(["new-session", "-d", "-s", "t", "-x", "100", "-y", "30", "--"]).arg(exe);
+            command.args(["--exact", "handoff::tests::take_in_a_tmux_pane", "--ignored", "--nocapture", "--test-threads=1"]);
+            assert!(command.status().expect("tmux runs").success(), "tmux started");
+            tmux
+        }
+
+        fn command(&self) -> Command {
+            let mut command = Command::new("tmux");
+            command.env_remove("TMUX").env_remove("TMUX_PANE").arg("-S").arg(&self.socket).args(["-f", "/dev/null"]);
+            command
+        }
+
+        fn run(&self, args: &[&str]) -> bool {
+            self.command().args(args).output().expect("tmux runs").status.success()
+        }
+
+        /// What the pane shows.
+        fn screen(&self) -> String {
+            let shown = self.command().args(["capture-pane", "-p", "-t", "t"]).output().expect("tmux runs");
+            String::from_utf8_lossy(&shown.stdout).into_owned()
+        }
+
+        fn wait_for(&self, text: &str) {
+            wait_until(&format!("{text:?} in tmux"), || self.screen().contains(text));
+        }
+    }
+
+    impl Drop for Tmux {
+        fn drop(&mut self) {
+            let _ = self.command().arg("kill-server").output();
+        }
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} did not come in 10 s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// `tapust take` as the tmux tests run it in their panes.
+    #[test]
+    #[ignore = "the tmux tests run it in a pane"]
+    fn take_in_a_tmux_pane() {
+        let pid = std::env::var("TAPUST_TEST_TAKE").expect("the pid to take").parse().expect("a pid");
+        take(pid).expect("tapust take");
+    }
+
+    /// A pane goes on in a tmux pane with its screen: what is typed there
+    /// reaches its program, and so does the pane's new size. Another process
+    /// takes it from there; back in tmux, its program ends, and so does
+    /// `tapust take`.
+    #[test]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs tmux and /bin/sh")]
+    fn a_pane_goes_on_in_tmux() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-handoff/tmux");
+        let _ = std::fs::remove_dir_all(&dir);
+        let runtime = dir.join("run");
+        std::fs::create_dir_all(runtime.join("tapust")).unwrap();
+        let pty = Pty::spawn_command(Command::new("/bin/sh"), 80, 24, (8, 16), Path::new("/")).unwrap();
+        let io = PaneIo::start(pty, term::Terminal::new(80, 24, 1000), || {}).unwrap();
+        let (pid, shared) = (io.pty.pid(), io.shared.clone());
+        let holder = OnePane(Arc::new(Mutex::new(Some(io))));
+        control::bind(&runtime.join("tapust/holder.sock"), holder.clone()).unwrap();
+        shared.write(b"for i in $(seq 30); do echo line $i of the pane; done\r");
+        wait_for_text(&shared, "line 30 of the pane");
+
+        let tmux = Tmux::take(dir.join("tmux.sock"), &runtime, pid);
+        tmux.wait_for("line 30 of the pane");
+        wait_until("the holder letting the pane go", || holder.0.lock().is_none());
+        tmux.run(&["send-keys", "-t", "t", "echo typed $$", "Enter"]);
+        tmux.wait_for(&format!("typed {pid}"));
+        assert!(tmux.run(&["resize-window", "-t", "t", "-x", "90", "-y", "25"]));
+        tmux.run(&["send-keys", "-t", "t", "stty size", "Enter"]);
+        tmux.wait_for("25 90");
+        let relays: Vec<PathBuf> =
+            client::sockets_in(&runtime.join("tapust")).into_iter().filter(|s| !s.ends_with("holder.sock")).collect();
+        let [relay] = relays.as_slice() else { panic!("one relay listens: {relays:?}") };
+        let listed: Vec<_> = client::panes(relay).unwrap().into_iter().map(|p| (p.pid, p.cols, p.rows, p.name)).collect();
+        assert_eq!(listed, [(pid, 90, 25, "sh".to_owned())]);
+
+        // Another process takes the pane from tmux, and tapust take ends.
+        let handoff = client::take(relay, pid).unwrap().confirm().unwrap();
+        wait_until("tmux ending", || !tmux.run(&["has-session"]));
+        assert!(!relay.exists(), "tapust take removed its socket");
+        let pty = Pty::adopt(handoff.master).unwrap();
+        assert_eq!(pty.pid(), pid);
+        // SAFETY: a pidfd of the program, readable once it ended.
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) } as libc::c_int;
+        assert!(pidfd >= 0, "the program runs");
+        // SAFETY: the new pidfd, owned from here on.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+        assert_eq!((handoff.cols, handoff.rows), (90, 25));
+        let mut terminal = term::Terminal::new(handoff.cols, handoff.rows, 1000);
+        terminal.feed(&handoff.replay);
+        assert!(contains(&terminal.replay(), &format!("typed {pid}")), "the screen in tmux comes along");
+        let io = PaneIo::start(pty, terminal, || {}).unwrap();
+        io.shared.write(&handoff.pending);
+        io.shared.write(b"echo back $$\r");
+        wait_for_text(&io.shared, &format!("back {pid}"));
+
+        // Back in tmux, its program ends, and so does tapust take.
+        *holder.0.lock() = Some(io);
+        let tmux = Tmux::take(dir.join("tmux2.sock"), &runtime, pid);
+        tmux.wait_for(&format!("back {pid}"));
+        tmux.run(&["send-keys", "-t", "t", "exit", "Enter"]);
+        let mut ended = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one pollfd of the pidfd above.
+        assert_eq!(unsafe { libc::poll(&mut ended, 1, 10_000) }, 1, "the program ended");
+        wait_until("tmux ending", || !tmux.run(&["has-session"]));
     }
 }

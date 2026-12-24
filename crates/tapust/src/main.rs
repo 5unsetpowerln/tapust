@@ -47,7 +47,8 @@ use winit::event_loop::EventLoop;
 #[cfg(unix)]
 const USAGE: &str = "usage: tapust [--fork] [--load-layout FILE | -e PROGRAM [ARGS...]]
        tapust --save-layout FILE
-       tapust panes";
+       tapust panes
+       tapust take PID";
 #[cfg(windows)]
 const USAGE: &str = "usage: tapust [--fork] [--load-layout FILE | -e PROGRAM [ARGS...]]
        tapust --save-layout FILE";
@@ -64,6 +65,10 @@ enum Cli {
     /// List the panes of this user's tapust processes.
     #[cfg(unix)]
     Panes,
+    /// Go on with the pane running the process in the tmux pane this runs
+    /// in.
+    #[cfg(unix)]
+    Take(u32),
 }
 
 fn parse_args(args: &[OsString]) -> Option<Cli> {
@@ -73,6 +78,8 @@ fn parse_args(args: &[OsString]) -> Option<Cli> {
         [flag, file] if flag == "--save-layout" && !fork => return Some(Cli::SaveLayout(file.into())),
         #[cfg(unix)]
         [word] if word == "panes" && !fork => return Some(Cli::Panes),
+        #[cfg(unix)]
+        [word, pid] if word == "take" && !fork => return pid.to_str()?.parse().ok().map(Cli::Take),
         [flag, file] if flag == "--load-layout" => (None, Some(file.into())),
         [flag, program @ ..] if flag == "-e" && !program.is_empty() => (Some(program.to_vec()), None),
         _ => return None,
@@ -142,26 +149,26 @@ mod console {
     }
 }
 
+/// Ends a command that asks the running tapust processes: its error goes
+/// to stderr, with the exit status 1.
+fn answered(done: Result<(), String>) -> Result<(), Box<dyn Error>> {
+    if let Err(err) = done {
+        eprintln!("tapust: {err}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(windows)]
     console::attach();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (command, layout) = match parse_args(&args).ok_or(USAGE)? {
-        Cli::SaveLayout(file) => {
-            if let Err(err) = control::save_layout(&file) {
-                eprintln!("tapust: {err}");
-                std::process::exit(1);
-            }
-            return Ok(());
-        }
+        Cli::SaveLayout(file) => return answered(control::save_layout(&file)),
         #[cfg(unix)]
-        Cli::Panes => {
-            if let Err(err) = handoff::list() {
-                eprintln!("tapust: {err}");
-                std::process::exit(1);
-            }
-            return Ok(());
-        }
+        Cli::Panes => return answered(handoff::list()),
+        #[cfg(unix)]
+        Cli::Take(pid) => return answered(handoff::take(pid)),
         // Read before anything starts, so that a bad file is all that happens.
         Cli::Run { fork: false, command, layout } => {
             (command, layout.map(|file| layout::Layout::read(&file)).transpose()?)
@@ -214,7 +221,9 @@ mod tests {
         assert_eq!(parse(&["--fork", "-e", "--fork"]), run(true, Some(&["--fork"]), None));
         #[cfg(unix)]
         assert_eq!(parse(&["panes"]), Some(Cli::Panes));
-        let bad: [&[&str]; 10] = [
+        #[cfg(unix)]
+        assert_eq!(parse(&["take", "42"]), Some(Cli::Take(42)));
+        let bad: [&[&str]; 14] = [
             &["-e"],
             &["--load-layout"],
             &["--save-layout"],
@@ -225,6 +234,10 @@ mod tests {
             &["--fork", "--fork"],
             &["panes", "x"],
             &["--fork", "panes"],
+            &["take"],
+            &["take", "x"],
+            &["take", "1", "2"],
+            &["--fork", "take", "1"],
         ];
         for bad in bad {
             assert_eq!(parse(bad), None, "{bad:?}");

@@ -104,6 +104,14 @@ pub fn listen(host: impl Host + 'static) -> Result<(), String> {
     sys::listen(MainThread)
 }
 
+/// Listens for requests on a thread of its own, which has `host` answer
+/// them on the threads of the clients: for a process with no windows,
+/// whose host keeps what it holds behind locks of its own.
+#[cfg(unix)]
+pub fn listen_threaded(host: impl Host + Send + Sync + 'static) -> Result<(), String> {
+    sys::listen(host)
+}
+
 /// Answers the clients of a socket at `path` with `host`, as `listen` does.
 #[cfg(all(test, unix))]
 pub(crate) fn bind(path: &Path, host: impl Host + Send + Sync + 'static) -> std::io::Result<()> {
@@ -238,7 +246,6 @@ fn request(mut stream: impl Read + Write, file: &Path) -> Result<(), Result<Stri
 
 /// What a process that takes a pane over asks of the pane's holder.
 #[cfg(unix)]
-#[cfg_attr(not(test), expect(dead_code, reason = "tapust take is the client"))]
 pub mod client {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -633,7 +640,7 @@ mod sys {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -709,7 +716,7 @@ mod tests {
 
     /// One pane of a program, given on the client's thread.
     #[derive(Clone)]
-    struct OnePane(Arc<Mutex<Option<PaneIo<term::Terminal>>>>);
+    pub(crate) struct OnePane(pub(crate) Arc<Mutex<Option<PaneIo<term::Terminal>>>>);
 
     impl Host for OnePane {
         fn save_layout(&self, _: &Path) -> Result<(), String> {
@@ -786,12 +793,12 @@ mod tests {
         go_on.send(()).unwrap();
     }
 
-    fn contains(bytes: &[u8], text: &str) -> bool {
+    pub(crate) fn contains(bytes: &[u8], text: &str) -> bool {
         bytes.windows(text.len()).any(|w| w == text.as_bytes())
     }
 
     /// Waits until the terminal shows `text`.
-    fn wait_for_text(shared: &Shared<term::Terminal>, text: &str) {
+    pub(crate) fn wait_for_text(shared: &Shared<term::Terminal>, text: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !contains(&shared.term.lock().replay(), text) {
             assert!(Instant::now() < deadline, "{text:?} did not come");

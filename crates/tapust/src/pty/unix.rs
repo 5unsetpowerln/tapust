@@ -6,6 +6,7 @@
 //! one, that got a copy of its master: the process on it goes on, as its
 //! session hangs up only when the last copy of the master closes.
 
+use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::ffi::{CStr, OsStr};
 use std::io;
@@ -62,7 +63,6 @@ enum Process {
     Child(Child),
     /// Handed over with the PTY: its parent reaps it, so its exit shows on
     /// `pidfd` but its status is not known.
-    #[cfg_attr(not(test), expect(dead_code, reason = "panes are handed over through the control socket"))]
     Adopted { pid: libc::pid_t, pidfd: OwnedFd },
 }
 
@@ -193,7 +193,6 @@ impl Pty {
 }
 
 /// Handing the PTY over to another holder.
-#[cfg_attr(not(test), expect(dead_code, reason = "panes are handed over through the control socket"))]
 impl Pty {
     /// Goes on with a PTY whose master another holder handed over, and with
     /// the process on it, the session leader of its slave side.
@@ -346,15 +345,16 @@ pub struct Handoff {
     pub replay: Vec<u8>,
 }
 
-impl PaneIo<term::Terminal> {
+impl<T: Feed + Borrow<term::Terminal>> PaneIo<T> {
     /// Stops the I/O for another holder, with what that needs to go on:
     /// `release` lets the pane go once it took them, `resume` goes on.
     pub fn hand_over(&mut self) -> io::Result<Handoff> {
         let master = self.pty.master.try_clone()?;
         self.pause();
-        let term = self.shared.term.lock();
+        let guard = self.shared.term.lock();
+        let term: &term::Terminal = (*guard).borrow();
         let (cols, rows, replay) = (term.cols(), term.rows(), term.replay());
-        drop(term);
+        drop(guard);
         Ok(Handoff { master, cols, rows, pending: self.shared.pending_input(), replay })
     }
 }
