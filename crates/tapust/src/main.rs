@@ -47,7 +47,8 @@ use winit::event_loop::EventLoop;
 #[cfg(unix)]
 const USAGE: &str = "usage: tapust [--fork] [--load-layout FILE | -e PROGRAM [ARGS...]]
        tapust --save-layout FILE
-       tapust panes";
+       tapust panes
+       tapust take [PID]";
 #[cfg(windows)]
 const USAGE: &str = "usage: tapust [--fork] [--load-layout FILE | -e PROGRAM [ARGS...]]
        tapust --save-layout FILE";
@@ -64,6 +65,10 @@ enum Cli {
     /// List the panes of this user's tapust processes.
     #[cfg(unix)]
     Panes,
+    /// Run tmux in the pane running the process, or in the pane this runs
+    /// in, as if it had been started there.
+    #[cfg(unix)]
+    Take(Option<u32>),
     /// Relay between this terminal and the pane running the process, as
     /// tapust has a tmux pane do.
     #[cfg(unix)]
@@ -77,6 +82,10 @@ fn parse_args(args: &[OsString]) -> Option<Cli> {
         [flag, file] if flag == "--save-layout" && !fork => return Some(Cli::SaveLayout(file.into())),
         #[cfg(unix)]
         [word] if word == "panes" && !fork => return Some(Cli::Panes),
+        #[cfg(unix)]
+        [word] if word == "take" && !fork => return Some(Cli::Take(None)),
+        #[cfg(unix)]
+        [word, pid] if word == "take" && !fork => return pid.to_str()?.parse().ok().map(|pid| Cli::Take(Some(pid))),
         #[cfg(unix)]
         [word, pid] if word == "relay" && !fork => return pid.to_str()?.parse().ok().map(Cli::Relay),
         [flag, file] if flag == "--load-layout" => (None, Some(file.into())),
@@ -167,6 +176,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         #[cfg(unix)]
         Cli::Panes => return answered(handoff::list()),
         #[cfg(unix)]
+        Cli::Take(pid) => return answered(handoff::take(pid)),
+        #[cfg(unix)]
         Cli::Relay(pid) => return answered(handoff::relay_pane(pid)),
         // Read before anything starts, so that a bad file is all that happens.
         Cli::Run { fork: false, command, layout } => {
@@ -222,7 +233,11 @@ mod tests {
         assert_eq!(parse(&["panes"]), Some(Cli::Panes));
         #[cfg(unix)]
         assert_eq!(parse(&["relay", "42"]), Some(Cli::Relay(42)));
-        let bad: [&[&str]; 14] = [
+        #[cfg(unix)]
+        assert_eq!(parse(&["take"]), Some(Cli::Take(None)));
+        #[cfg(unix)]
+        assert_eq!(parse(&["take", "42"]), Some(Cli::Take(Some(42))));
+        let bad: [&[&str]; 18] = [
             &["-e"],
             &["--load-layout"],
             &["--save-layout"],
@@ -237,6 +252,10 @@ mod tests {
             &["relay", "x"],
             &["relay", "1", "2"],
             &["--fork", "relay", "1"],
+            &["take", "x"],
+            &["take", "1", "2"],
+            &["--fork", "take"],
+            &["--fork", "take", "1"],
         ];
         for bad in bad {
             assert_eq!(parse(bad), None, "{bad:?}");

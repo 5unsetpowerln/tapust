@@ -346,7 +346,6 @@ pub mod client {
     /// Asks the process at `socket` to run tmux in its pane running `pid`,
     /// as if it had been started there: Ok once the pane's program moved
     /// into the session tmux made.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn tmux(socket: &Path, pid: u32) -> Result<(), String> {
         let fail = |err: std::io::Error| format!("cannot ask {} for tmux: {err}", socket.display());
         let mut stream = sys::connect(socket).map_err(fail)?;

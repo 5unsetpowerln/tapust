@@ -1,13 +1,15 @@
 //! Moving panes between the processes that hold them, for working on a
 //! pane from elsewhere, as over ssh in tmux: `tapust panes` lists the panes
-//! of this user's tapust processes. tmux cannot run a program started
-//! outside it, so `tapust relay PID` in a tmux pane holds the PTY of the
-//! pane running PID and relays between it and the tmux pane. It answers on
-//! a socket of its own as tapust does, so that the pane can move on from
-//! there.
+//! of this user's tapust processes, and `tapust take [PID]` has tmux run in
+//! the pane running PID, or in the pane it runs in, as if it had been
+//! started there, with the pane's program going on in tmux's session.
+//! tmux cannot run a program started outside it, so `tapust relay PID` in
+//! that session's pane holds the PTY of the pane running PID and relays
+//! between it and the tmux pane. It answers on a socket of its own as
+//! tapust does, so that the pane can move on from there.
 
-use std::ffi::OsString;
 use std::borrow::Borrow;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, FromRawFd};
@@ -64,6 +66,24 @@ pub fn relay_pane(pid: u32) -> Result<(), String> {
 }
 
 /// The socket in `dir` of the process that holds the pane running `pid`.
+/// Has tmux run in the pane running `pid`, or else in the pane this runs
+/// in, as if it had been started there: once this returns, the pane's
+/// program goes on in tmux's session.
+pub fn take(pid: Option<u32>) -> Result<(), String> {
+    let pid = match pid {
+        Some(pid) => pid,
+        None => own_pane()?,
+    };
+    client::tmux(&holder_of(&client::dir()?, pid)?, pid)
+}
+
+/// The program of the pane this runs in, which leads the session of the
+/// pane's PTY as a pane's program does.
+fn own_pane() -> Result<u32, String> {
+    let leader = unsafe { libc::getsid(0) };
+    u32::try_from(leader).map_err(|_| format!("tapust take finds no session: {}", std::io::Error::last_os_error()))
+}
+
 pub(crate) fn holder_of(dir: &Path, pid: u32) -> Result<PathBuf, String> {
     let holds = |socket: &PathBuf| client::panes(socket).is_ok_and(|panes| panes.iter().any(|pane| pane.pid == pid));
     let holder = client::sockets_in(dir).into_iter().find(holds);
@@ -436,6 +456,68 @@ pub(crate) mod tests {
         let mut command = vec!["env".into(), format!("TAPUST_TEST_RELAY={pid}").into(), exe.into_os_string()];
         command.extend(["--exact", "handoff::tests::relay_in_a_tmux_pane", "--ignored", "--nocapture", "--test-threads=1"].map(OsString::from));
         command
+    }
+
+    /// Holds one pane, of `pid`, and tells the test of each request for
+    /// tmux, which it answers `ok`.
+    struct Takes {
+        pid: u32,
+        asked: Mutex<std::sync::mpsc::Sender<u32>>,
+    }
+
+    impl Host for Takes {
+        fn save_layout(&self, _: &Path) -> Result<(), String> {
+            Err("no layout here".to_owned())
+        }
+
+        fn panes(&self) -> Vec<PaneInfo> {
+            vec![PaneInfo { pid: self.pid, cols: 80, rows: 24, name: "sh".to_owned(), title: String::new() }]
+        }
+
+        fn give(&self, _: u32) -> Result<crate::pty::Handoff, String> {
+            Err("not given here".to_owned())
+        }
+
+        fn settle(&self, _: u32, _: bool) {}
+
+        fn tmux(&self, pid: u32) -> Result<control::Moving, String> {
+            let _ = self.asked.lock().send(pid);
+            let (moved, moving) = std::sync::mpsc::channel();
+            let _ = moved.send(Ok(()));
+            Ok(moving)
+        }
+    }
+
+    /// `tapust take` typed in a pane asks for tmux in that pane, whose
+    /// program leads its session: the shell, not tapust take itself.
+    #[test]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs /bin/sh")]
+    fn take_in_a_pane_asks_for_its_own() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-handoff/take");
+        let _ = std::fs::remove_dir_all(&dir);
+        let runtime = dir.join("run");
+        std::fs::create_dir_all(runtime.join("tapust")).unwrap();
+        let exe = std::env::current_exe().expect("the test binary");
+        let line = format!(
+            "read go; '{}' --exact handoff::tests::take_in_a_pane --ignored --nocapture --test-threads=1; echo done $?",
+            exe.display()
+        );
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(line).env("XDG_RUNTIME_DIR", &runtime);
+        let pty = Pty::spawn_command(command, 80, 24, (8, 16), Path::new("/")).unwrap();
+        let io = PaneIo::start(pty, term::Terminal::new(80, 24, 1000), || {}).unwrap();
+        let (asked, asks) = std::sync::mpsc::channel();
+        control::bind(&runtime.join("tapust/holder.sock"), Takes { pid: io.pty.pid(), asked: Mutex::new(asked) }).unwrap();
+        io.shared.write(b"go\r");
+        wait_for_text(&io.shared, "done 0");
+        assert_eq!(asks.try_recv(), Ok(io.pty.pid()));
+    }
+
+    /// `tapust take` as the test above runs it in its pane.
+    #[test]
+    #[ignore = "take_in_a_pane_asks_for_its_own runs it in a pane"]
+    fn take_in_a_pane() {
+        take(None).expect("tapust take");
     }
 
     /// tapust has tmux run itself as the relay.

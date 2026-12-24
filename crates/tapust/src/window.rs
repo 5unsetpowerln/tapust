@@ -3712,7 +3712,6 @@ mod tests {
             use std::os::unix::fs::DirBuilderExt;
             use std::sync::atomic::Ordering;
 
-            use crate::control::client;
             use crate::handoff::tests::{END, RELAY, RELAY_BY_TEST, Tmux};
 
             // The tmux run without -S finds this server, which reads no
@@ -3739,10 +3738,9 @@ mod tests {
             };
             tapust.wait_until("the program's output", || shows("line 30 of the pane"));
             let pid = running().expect("the program");
-            let socket = crate::control::path().expect("the control socket").to_owned();
+            // As `tapust take PID` asks from outside tapust.
             let ask = |tapust: &mut Tapust| {
-                let socket = socket.clone();
-                let asking = std::thread::spawn(move || client::tmux(&socket, pid));
+                let asking = std::thread::spawn(move || crate::handoff::take(Some(pid)));
                 tapust.wait_until("the end of the move", || asking.is_finished());
                 asking.join().unwrap()
             };
