@@ -3,6 +3,7 @@
 //! of this user's tapust processes, and `tapust take [PID]` has tmux run in
 //! the pane running PID, or in the pane it runs in, as if it had been
 //! started there, with the pane's program going on in tmux's session.
+//! `tapust back [PID]` takes such a program back to tapust.
 //! tmux cannot run a program started outside it, so `tapust relay PID` in
 //! that session's pane holds the PTY of the pane running PID and relays
 //! between it and the tmux pane. It answers on a socket of its own as
@@ -76,11 +77,38 @@ pub fn take(pid: Option<u32>) -> Result<(), String> {
     client::tmux(&holder_of(&client::dir()?, pid)?, pid)
 }
 
+/// Takes the program `pid`, or else the program of the pane this runs in,
+/// back from tmux to the tapust it moved from, or, if that is gone, to the
+/// tapust of the pane this runs in: once this returns, the program runs in
+/// a pane of tapust.
+pub fn back(pid: Option<u32>) -> Result<(), String> {
+    let pid = match pid {
+        Some(pid) => pid,
+        None => own_pane()?,
+    };
+    let here = std::env::var_os(control::ENV).map(PathBuf::from);
+    back_in(&client::dir()?, pid, here.as_deref())
+}
+
+/// Takes the program `pid` back with the processes whose sockets are in
+/// `dir`: the relay that holds it tells the tapust it came from, which
+/// takes it, or else the tapust at `here` does.
+fn back_in(dir: &Path, pid: u32, here: Option<&Path>) -> Result<(), String> {
+    let origin = client::origin(&holder_of(dir, pid)?, pid)?;
+    if client::panes(&origin).is_ok() {
+        return client::back(&origin, pid);
+    }
+    match here.filter(|here| *here != origin) {
+        Some(here) => client::back(here, pid),
+        None => Err(format!("the tapust {pid} moved from is gone; tapust back {pid} in a pane of tapust takes it there")),
+    }
+}
+
 /// The program of the pane this runs in, which leads the session of the
 /// pane's PTY as a pane's program does.
 fn own_pane() -> Result<u32, String> {
     let leader = unsafe { libc::getsid(0) };
-    u32::try_from(leader).map_err(|_| format!("tapust take finds no session: {}", std::io::Error::last_os_error()))
+    u32::try_from(leader).map_err(|_| format!("cannot find the pane this runs in: {}", std::io::Error::last_os_error()))
 }
 
 /// The socket in `dir` of the process that holds the pane running `pid`.
@@ -139,6 +167,8 @@ impl Borrow<term::Terminal> for Relay {
 struct Holding {
     pane: Mutex<Option<PaneIo<Relay>>>,
     events: mpsc::Sender<Event>,
+    /// The socket of the process the pane was taken from.
+    origin: PathBuf,
 }
 
 impl Holding {
@@ -161,6 +191,14 @@ impl Host for Holder {
 
     fn tmux(&self, _: u32) -> Result<control::Moving, String> {
         Err("the pane is in tmux already".to_owned())
+    }
+
+    fn origin(&self, pid: u32) -> Result<PathBuf, String> {
+        let pane = self.0.pane.lock();
+        match &*pane {
+            Some(io) if io.pty.pid() == pid => Ok(self.0.origin.clone()),
+            _ => Err(format!("no pane runs {pid}")),
+        }
     }
 
     fn panes(&self) -> Vec<PaneInfo> {
@@ -215,7 +253,7 @@ fn relay(socket: &Path, pid: u32) -> Result<(), String> {
     let relay = Relay { term, out: out.try_clone().map_err(fail)? };
     let raw = Raw::enter().map_err(fail)?;
     let (events, heard) = mpsc::channel();
-    let holding = Arc::new(Holding { pane: Mutex::new(None), events });
+    let holding = Arc::new(Holding { pane: Mutex::new(None), events, origin: socket.to_owned() });
     control::listen_threaded(Holder(holding.clone()))?;
     let _listening = Listening;
     hear_signals(holding.events.clone()).map_err(fail)?;
@@ -518,6 +556,127 @@ pub(crate) mod tests {
     #[ignore = "take_in_a_pane_asks_for_its_own runs it in a pane"]
     fn take_in_a_pane() {
         take(None).expect("tapust take");
+    }
+
+    /// A relay that holds the program `pid` in tmux, which it took from
+    /// the process at `origin`.
+    struct Relays {
+        pid: u32,
+        origin: PathBuf,
+    }
+
+    impl Host for Relays {
+        fn save_layout(&self, _: &Path) -> Result<(), String> {
+            Err("no layout here".to_owned())
+        }
+
+        fn panes(&self) -> Vec<PaneInfo> {
+            vec![pane(self.pid, "sh", "")]
+        }
+
+        fn give(&self, _: u32) -> Result<Handoff, String> {
+            Err("not given here".to_owned())
+        }
+
+        fn settle(&self, _: u32, _: bool) {}
+
+        fn origin(&self, pid: u32) -> Result<PathBuf, String> {
+            if pid == self.pid { Ok(self.origin.clone()) } else { Err(format!("no pane runs {pid}")) }
+        }
+    }
+
+    /// A tapust that holds no pane, and tells the test of each program it
+    /// is asked to take back, which comes back at once.
+    struct Backs(Mutex<std::sync::mpsc::Sender<u32>>);
+
+    impl Host for Backs {
+        fn save_layout(&self, _: &Path) -> Result<(), String> {
+            Err("no layout here".to_owned())
+        }
+
+        fn panes(&self) -> Vec<PaneInfo> {
+            Vec::new()
+        }
+
+        fn give(&self, _: u32) -> Result<Handoff, String> {
+            Err("not given here".to_owned())
+        }
+
+        fn settle(&self, _: u32, _: bool) {}
+
+        fn back(&self, pid: u32) -> Result<control::Moving, String> {
+            let _ = self.0.lock().send(pid);
+            let (moved, moving) = std::sync::mpsc::channel();
+            let _ = moved.send(Ok(()));
+            Ok(moving)
+        }
+    }
+
+    /// A fresh directory for a test's sockets.
+    fn sockets_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-handoff").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A program goes back to the tapust it moved from, which the relay
+    /// holding it tells; once that is gone, to the tapust of the pane the
+    /// request is typed in; and with neither, nowhere, as told.
+    #[test]
+    fn back_goes_to_the_tapust_the_program_moved_from() {
+        let dir = sockets_dir("back");
+        let others = sockets_dir("back-others");
+        let (origin_asked, origin_asks) = std::sync::mpsc::channel();
+        let (here_asked, here_asks) = std::sync::mpsc::channel();
+        control::bind(&dir.join("1.sock"), Backs(Mutex::new(origin_asked))).unwrap();
+        control::bind(&dir.join("2.sock"), Relays { pid: 42, origin: dir.join("1.sock") }).unwrap();
+        control::bind(&others.join("here.sock"), Backs(Mutex::new(here_asked))).unwrap();
+        assert_eq!(back_in(&dir, 42, Some(&others.join("here.sock"))), Ok(()));
+        assert_eq!(origin_asks.try_recv(), Ok(42));
+        assert!(here_asks.try_recv().is_err(), "asked here too");
+        control::bind(&dir.join("3.sock"), Relays { pid: 43, origin: dir.join("gone.sock") }).unwrap();
+        assert_eq!(back_in(&dir, 43, Some(&others.join("here.sock"))), Ok(()));
+        assert_eq!(here_asks.try_recv(), Ok(43));
+        assert!(origin_asks.try_recv().is_err(), "asked where it did not come from");
+        let gone = "the tapust 43 moved from is gone; tapust back 43 in a pane of tapust takes it there".to_owned();
+        assert_eq!(back_in(&dir, 43, None), Err(gone.clone()));
+        assert_eq!(back_in(&dir, 43, Some(&dir.join("gone.sock"))), Err(gone));
+        assert_eq!(back_in(&dir, 44, None), Err("no pane runs 44; tapust panes lists the panes".to_owned()));
+    }
+
+    /// `tapust back` typed in a pane in tmux asks for the program of that
+    /// pane, which leads its session: the shell, not tapust back itself.
+    #[test]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs /bin/sh")]
+    fn back_in_a_pane_asks_for_its_own() {
+        // Short, for a socket path the kernel takes.
+        let dir = sockets_dir("back-pane");
+        let runtime = dir.join("run");
+        std::fs::create_dir_all(runtime.join("tapust")).unwrap();
+        let exe = std::env::current_exe().expect("the test binary");
+        let line = format!(
+            "read go; '{}' --exact handoff::tests::back_in_a_pane --ignored --nocapture --test-threads=1; echo done $?",
+            exe.display()
+        );
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(line).env("XDG_RUNTIME_DIR", &runtime).env_remove(control::ENV);
+        let pty = Pty::spawn_command(command, 80, 24, (8, 16), Path::new("/")).unwrap();
+        let io = PaneIo::start(pty, term::Terminal::new(80, 24, 1000), || {}).unwrap();
+        let (asked, asks) = std::sync::mpsc::channel();
+        let origin = runtime.join("tapust/o.sock");
+        control::bind(&origin, Backs(Mutex::new(asked))).unwrap();
+        control::bind(&runtime.join("tapust/r.sock"), Relays { pid: io.pty.pid(), origin }).unwrap();
+        io.shared.write(b"go\r");
+        wait_for_text(&io.shared, "done 0");
+        assert_eq!(asks.try_recv(), Ok(io.pty.pid()));
+    }
+
+    /// `tapust back` as the test above runs it in its pane.
+    #[test]
+    #[ignore = "back_in_a_pane_asks_for_its_own runs it in a pane"]
+    fn back_in_a_pane() {
+        back(None).expect("tapust back");
     }
 
     /// tapust has tmux run itself as the relay.

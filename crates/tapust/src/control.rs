@@ -23,6 +23,12 @@
 //! - `tmux PID` has tmux run in the pane running PID, as if it had been
 //!   started there, which moves the pane's program into the session it
 //!   makes. It is answered `ok` once the program moved, or `error REASON`.
+//! - `back PID` takes the program PID back from tmux, into the pane it
+//!   came from if that still shows tmux, or else into a new tab. It is
+//!   answered `ok` once the program runs there, or `error REASON`.
+//! - `origin PID` asks the relay that holds PID in tmux for the socket of
+//!   the process it took the program from. It is answered `ok PATH`, the
+//!   path escaped as in the layout file, or `error REASON`.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -68,9 +74,21 @@ pub trait Host {
     fn tmux(&self, pid: u32) -> Result<Moving, String> {
         Err(format!("this process cannot run tmux in the pane of {pid}"))
     }
+    /// Takes the program `pid` back from tmux, into the pane it came from
+    /// if that still shows tmux, or else into a new tab.
+    #[cfg(unix)]
+    fn back(&self, pid: u32) -> Result<Moving, String> {
+        Err(format!("this process cannot take {pid} back"))
+    }
+    /// The socket of the process that the relay holding the program `pid`
+    /// took it from.
+    #[cfg(unix)]
+    fn origin(&self, pid: u32) -> Result<PathBuf, String> {
+        Err(format!("{pid} is not in tmux"))
+    }
 }
 
-/// Tells once whether a pane's program moved into tmux, or why not.
+/// Tells once whether a program moved, into tmux or back, or why not.
 #[cfg(unix)]
 pub type Moving = std::sync::mpsc::Receiver<Result<(), String>>;
 
@@ -184,6 +202,16 @@ impl Host for MainThread {
     fn tmux(&self, pid: u32) -> Result<Moving, String> {
         on_main_thread(move |host| host.tmux(pid))
     }
+
+    #[cfg(unix)]
+    fn back(&self, pid: u32) -> Result<Moving, String> {
+        on_main_thread(move |host| host.back(pid))
+    }
+
+    #[cfg(unix)]
+    fn origin(&self, pid: u32) -> Result<PathBuf, String> {
+        on_main_thread(move |host| host.origin(pid))
+    }
 }
 
 /// What a request asks.
@@ -196,6 +224,10 @@ enum Request {
     Give(u32),
     #[cfg(unix)]
     Tmux(u32),
+    #[cfg(unix)]
+    Back(u32),
+    #[cfg(unix)]
+    Origin(u32),
 }
 
 fn parse_request(line: &[u8]) -> Option<Request> {
@@ -209,12 +241,15 @@ fn parse_request(line: &[u8]) -> Option<Request> {
         return Some(Request::List);
     }
     #[cfg(unix)]
-    if let Some(pid) = line.strip_prefix(b"give ") {
-        return std::str::from_utf8(pid).ok()?.parse().ok().map(Request::Give);
-    }
-    #[cfg(unix)]
-    if let Some(pid) = line.strip_prefix(b"tmux ") {
-        return std::str::from_utf8(pid).ok()?.parse().ok().map(Request::Tmux);
+    if let Some((word, pid)) = std::str::from_utf8(line).ok().and_then(|line| line.split_once(' ')) {
+        let pid = pid.parse().ok()?;
+        return match word {
+            "give" => Some(Request::Give(pid)),
+            "tmux" => Some(Request::Tmux(pid)),
+            "back" => Some(Request::Back(pid)),
+            "origin" => Some(Request::Origin(pid)),
+            _ => None,
+        };
     }
     None
 }
@@ -232,17 +267,40 @@ fn serve(stream: &sys::Stream, host: &dyn Host) {
         Ok(Request::List) => sys::list(stream, host),
         #[cfg(unix)]
         Ok(Request::Give(pid)) => sys::give(stream, host, pid),
-        // The move takes its time on this thread, not on the host's.
+        // A move takes its time on this thread, not on the host's.
         #[cfg(unix)]
-        Ok(Request::Tmux(pid)) => answer(stream, moved(host.tmux(pid))),
+        Ok(Request::Tmux(pid)) => answer(stream, awaited(host.tmux(pid), "the pane went before tmux took it")),
+        #[cfg(unix)]
+        Ok(Request::Back(pid)) => answer(stream, awaited(host.back(pid), "tapust went before the program came back")),
+        #[cfg(unix)]
+        Ok(Request::Origin(pid)) => answer_path(stream, host.origin(pid)),
         Err(err) => answer(stream, Err(err)),
     }
 }
 
-/// Waits for the end of a move into tmux.
+/// Waits for the end of a move, into tmux or back: `unanswered` if the
+/// mover went without telling.
 #[cfg(unix)]
-fn moved(moving: Result<Moving, String>) -> Result<(), String> {
-    moving?.recv().unwrap_or_else(|_| Err("the pane went before tmux took it".to_owned()))
+fn awaited(moving: Result<Moving, String>, unanswered: &str) -> Result<(), String> {
+    moving?.recv().unwrap_or_else(|_| Err(unanswered.to_owned()))
+}
+
+/// Writes `ok PATH`, the path escaped as in the layout file, or `error
+/// REASON`.
+#[cfg(unix)]
+fn answer_path(mut stream: &sys::Stream, path: Result<PathBuf, String>) {
+    let bytes = path.and_then(|path| {
+        layout::path_bytes(&path).map(<[u8]>::to_vec).ok_or_else(|| format!("{} is not Unicode", path.display()))
+    });
+    match bytes {
+        Ok(bytes) => {
+            let mut line = b"ok ".to_vec();
+            layout::encode(&bytes, &mut line);
+            line.push(b'\n');
+            let _ = stream.write_all(&line);
+        }
+        Err(err) => answer(stream, Err(err)),
+    }
 }
 
 /// Writes `ok` or `error REASON`.
@@ -348,11 +406,38 @@ pub mod client {
     /// into the session tmux made.
     pub fn tmux(socket: &Path, pid: u32) -> Result<(), String> {
         let fail = |err: std::io::Error| format!("cannot ask {} for tmux: {err}", socket.display());
-        let mut stream = sys::connect(socket).map_err(fail)?;
-        stream.write_all(format!("tmux {pid}\n").as_bytes()).map_err(fail)?;
-        let mut line = Vec::new();
-        BufReader::new(stream).read_until(b'\n', &mut line).map_err(fail)?;
+        let line = ask(socket, &format!("tmux {pid}\n")).map_err(fail)?;
         if line == b"ok\n" { Ok(()) } else { Err(refusal(&line)) }
+    }
+
+    /// Asks the process at `socket` to take the program `pid` back from
+    /// tmux: Ok once the program runs in a pane there.
+    pub fn back(socket: &Path, pid: u32) -> Result<(), String> {
+        let fail = |err: std::io::Error| format!("cannot ask {} for {pid}: {err}", socket.display());
+        let line = ask(socket, &format!("back {pid}\n")).map_err(fail)?;
+        if line == b"ok\n" { Ok(()) } else { Err(refusal(&line)) }
+    }
+
+    /// The socket of the process that the relay at `socket` took the
+    /// program `pid` from.
+    pub fn origin(socket: &Path, pid: u32) -> Result<PathBuf, String> {
+        let fail = |err: std::io::Error| format!("cannot ask {} where {pid} came from: {err}", socket.display());
+        let line = ask(socket, &format!("origin {pid}\n")).map_err(fail)?;
+        let Some(path) = line.strip_prefix(b"ok ").and_then(|path| path.strip_suffix(b"\n")) else {
+            return Err(refusal(&line));
+        };
+        let answered = || format!("{} answered {:?}", socket.display(), String::from_utf8_lossy(&line));
+        layout::decode(path).and_then(layout::path_from_bytes).ok_or_else(answered)
+    }
+
+    /// Sends the one-line `request` to the process at `socket`, and reads
+    /// the line it answers.
+    fn ask(socket: &Path, request: &str) -> std::io::Result<Vec<u8>> {
+        let mut stream = sys::connect(socket)?;
+        stream.write_all(request.as_bytes())?;
+        let mut line = Vec::new();
+        BufReader::new(stream).read_until(b'\n', &mut line)?;
+        Ok(line)
     }
 
     /// A pane its holder stopped for this process, until `confirm`; dropped,
@@ -774,6 +859,11 @@ pub(crate) mod tests {
         assert_eq!(parse_request(b"list\n"), Some(Request::List));
         assert_eq!(parse_request(b"give 42\n"), Some(Request::Give(42)));
         assert_eq!(parse_request(b"give -1\n"), None);
+        assert_eq!(parse_request(b"tmux 7\n"), Some(Request::Tmux(7)));
+        assert_eq!(parse_request(b"back 7\n"), Some(Request::Back(7)));
+        assert_eq!(parse_request(b"back x\n"), None);
+        assert_eq!(parse_request(b"origin 7\n"), Some(Request::Origin(7)));
+        assert_eq!(parse_request(b"origin\n"), None);
     }
 
     /// One pane of a program, given on the client's thread.
@@ -841,11 +931,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// A move asked for, and what ends it.
-    type Move = (u32, std::sync::mpsc::Sender<Result<(), String>>);
+    /// A move asked for: the request, the pid, and what ends it.
+    type Move = (&'static str, u32, std::sync::mpsc::Sender<Result<(), String>>);
 
     /// Tells the test of each move asked for, which ends when the test says.
     struct Moves(Mutex<std::sync::mpsc::Sender<Move>>);
+
+    impl Moves {
+        fn ask(&self, request: &'static str, pid: u32) -> Result<Moving, String> {
+            let (ends, moving) = std::sync::mpsc::channel();
+            let _ = self.0.lock().send((request, pid, ends));
+            Ok(moving)
+        }
+    }
 
     impl Host for Moves {
         fn save_layout(&self, _: &Path) -> Result<(), String> {
@@ -863,25 +961,32 @@ pub(crate) mod tests {
         fn settle(&self, _: u32, _: bool) {}
 
         fn tmux(&self, pid: u32) -> Result<Moving, String> {
-            let (ends, moving) = std::sync::mpsc::channel();
-            let _ = self.0.lock().send((pid, ends));
-            Ok(moving)
+            self.ask("tmux", pid)
+        }
+
+        fn back(&self, pid: u32) -> Result<Moving, String> {
+            self.ask("back", pid)
         }
     }
 
-    /// A request for tmux is answered once the move ends: `ok` once the
-    /// program moved, else why not. A host that runs no tmux refuses.
-    #[test]
-    fn tmux_is_answered_once_the_move_ends() {
-        let socket = test_dir("tmux").join("moves.sock");
+    /// A request for a move, into tmux or back, is answered once the move
+    /// ends: `ok` once the program moved, else why not, `unanswered` if
+    /// the mover went without telling. A host that cannot move refuses.
+    fn answered_once_the_move_ends(
+        request: &'static str,
+        ask_for: fn(&Path, u32) -> Result<(), String>,
+        unanswered: &str,
+        refused: &str,
+    ) {
+        let socket = test_dir(request).join("moves.sock");
         let (asked, moves) = std::sync::mpsc::channel();
         sys::bind(&socket, Moves(Mutex::new(asked))).unwrap();
         let ask = |pid: u32| {
             let (answered, answer) = std::sync::mpsc::channel();
             let socket = socket.clone();
-            std::thread::spawn(move || answered.send(client::tmux(&socket, pid)));
-            let (asked_for, ends) = moves.recv_timeout(Duration::from_secs(10)).expect("the move asked for");
-            assert_eq!(asked_for, pid);
+            std::thread::spawn(move || answered.send(ask_for(&socket, pid)));
+            let (asked_as, asked_for, ends) = moves.recv_timeout(Duration::from_secs(10)).expect("the move asked for");
+            assert_eq!((asked_as, asked_for), (request, pid));
             assert!(answer.recv_timeout(Duration::from_millis(200)).is_err(), "answered before the move ended");
             (ends, answer)
         };
@@ -894,10 +999,62 @@ pub(crate) mod tests {
         assert_eq!(answered(answer), Err("tmux ended: no server".to_owned()));
         let (ends, answer) = ask(9);
         drop(ends);
-        assert_eq!(answered(answer), Err("the pane went before tmux took it".to_owned()));
-        let refusing = test_dir("no-tmux").join("layouts.sock");
+        assert_eq!(answered(answer), Err(unanswered.to_owned()));
+        let refusing = test_dir(&format!("no-{request}")).join("layouts.sock");
         sys::bind(&refusing, Layouts::default()).unwrap();
-        assert_eq!(client::tmux(&refusing, 7), Err("this process cannot run tmux in the pane of 7".to_owned()));
+        assert_eq!(ask_for(&refusing, 7), Err(refused.to_owned()));
+    }
+
+    #[test]
+    fn tmux_is_answered_once_the_move_ends() {
+        answered_once_the_move_ends(
+            "tmux",
+            client::tmux,
+            "the pane went before tmux took it",
+            "this process cannot run tmux in the pane of 7",
+        );
+    }
+
+    #[test]
+    fn back_is_answered_once_the_move_ends() {
+        answered_once_the_move_ends("back", client::back, "tapust went before the program came back", "this process cannot take 7 back");
+    }
+
+    /// A relay's host, which took the program 7 from the process at its
+    /// path.
+    struct Origins(PathBuf);
+
+    impl Host for Origins {
+        fn save_layout(&self, _: &Path) -> Result<(), String> {
+            Err("no layout here".to_owned())
+        }
+
+        fn panes(&self) -> Vec<PaneInfo> {
+            Vec::new()
+        }
+
+        fn give(&self, _: u32) -> Result<Handoff, String> {
+            Err("no panes here".to_owned())
+        }
+
+        fn settle(&self, _: u32, _: bool) {}
+
+        fn origin(&self, pid: u32) -> Result<PathBuf, String> {
+            if pid == 7 { Ok(self.0.clone()) } else { Err(format!("no pane runs {pid}")) }
+        }
+    }
+
+    /// A relay tells where the program it holds came from, the path as it
+    /// is, and a process that holds no program in tmux says so.
+    #[test]
+    fn origin_is_answered_with_the_path() {
+        let dir = test_dir("origin");
+        let path = PathBuf::from("/run/user/1000/tapust/100% sure\n\u{e9}.sock");
+        sys::bind(&dir.join("relay.sock"), Origins(path.clone())).unwrap();
+        assert_eq!(client::origin(&dir.join("relay.sock"), 7), Ok(path));
+        assert_eq!(client::origin(&dir.join("relay.sock"), 8), Err("no pane runs 8".to_owned()));
+        sys::bind(&dir.join("layouts.sock"), Layouts::default()).unwrap();
+        assert_eq!(client::origin(&dir.join("layouts.sock"), 7), Err("7 is not in tmux".to_owned()));
     }
 
     /// The client hears `ok` before the holder lets the pane go, so a
