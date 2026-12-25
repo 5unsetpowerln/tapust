@@ -91,9 +91,16 @@ pub struct State {
     shown: Option<Overlay>,
     window_title_override: Option<String>,
     tick: Option<Source>,
-    /// The programs of the panes tmux runs in, by their pid.
+    /// The programs of the panes tmux runs in, by their pid, until the
+    /// relay takes them.
     #[cfg(unix)]
     away: HashMap<u32, tmux::Away>,
+    /// The programs that went on in tmux from here, by their pid.
+    #[cfg(unix)]
+    moved: tmux::Moves,
+    /// The new tabs' panes that programs taken back start in.
+    #[cfg(unix)]
+    coming: HashMap<PaneId, tmux::Coming>,
 }
 
 /// The OS's window and what draws into it.
@@ -530,6 +537,10 @@ impl Window {
                 tick: None,
                 #[cfg(unix)]
                 away: HashMap::new(),
+                #[cfg(unix)]
+                moved: HashMap::new(),
+                #[cfg(unix)]
+                coming: HashMap::new(),
             }),
             os: RefCell::new(None),
             modal: RefCell::new(None),
@@ -654,11 +665,15 @@ impl Window {
 
     /// ghostty's new tab, at window-new-tab-position.
     fn new_tab(self: &Rc<Self>) {
-        let at = match self.app.config().window_new_tab_position {
+        self.command(Command::NewWindow { cwd_of_active: true, at: self.new_tab_at() });
+    }
+
+    /// Where a new tab goes: window-new-tab-position.
+    fn new_tab_at(&self) -> NewAt {
+        match self.app.config().window_new_tab_position {
             NewTabPosition::Current => NewAt::AfterCurrent,
             NewTabPosition::End => NewAt::AfterLast,
-        };
-        self.command(Command::NewWindow { cwd_of_active: true, at });
+        }
     }
 
     /// Carries out a menu's or the palette's action.
@@ -1146,6 +1161,11 @@ impl Window {
     /// Starts the pane's program in a `cols` x `rows` terminal of `cell`
     /// pixel cells, once its profile is chosen.
     fn spawn(&self, st: &mut State, pane: PaneId, cols: u16, rows: u16, cell: (u32, u32)) {
+        #[cfg(unix)]
+        if let Some(coming) = st.coming.remove(&pane) {
+            self.start_coming(st, pane, coming, (cols, rows, cell));
+            return;
+        }
         let Some(p) = st.panes.get_mut(&pane) else { return };
         if let Some(size) = &mut p.choosing {
             *size = Some((cols, rows, cell));
@@ -1478,6 +1498,9 @@ impl Window {
                     let scale = self.geometry.borrow().scale;
                     let surface = Surface::new(pane, self.app.config(), points, scale, handler);
                     let (program, profile, choosing) = self.start_of(parent, is_restored, split);
+                    // A program taken back from tmux starts there instead.
+                    #[cfg(unix)]
+                    let choosing = choosing && !self.state.borrow().coming.contains_key(&pane);
                     let pane_state = Pane {
                         surface,
                         io: None,
@@ -3698,9 +3721,11 @@ mod tests {
         }
 
         /// tmux runs in a pane as if it had been started there, and the
-        /// pane's program goes on in its session; detached in the pane, tmux
-        /// gives the program back. tmux that ends before it takes the
-        /// program gives it back too.
+        /// pane's program goes on in its session, from where tapust back
+        /// takes it back into the pane that shows tmux. Detached in the pane,
+        /// tmux leaves it, and the pane closes while the program goes on in
+        /// tmux, from where tapust back takes it into a new tab. tmux that
+        /// ends before it takes the program gives it back.
         #[test]
         fn a_pane_moves_into_tmux() {
             headless::run("window::tests::sway::pane_moved_into_tmux_in_sway");
@@ -3723,53 +3748,86 @@ mod tests {
             let program = "printf 'line %s of the pane\\n' $(seq 30); while read x; do echo \"got $x $$\"; done";
             let mut tapust = Tapust::start(program, None);
             let win = first_window(&tapust);
-            let running = || {
+            let first = tab_panes(&win)[0];
+            let io_of = |pane: PaneId, f: &dyn Fn(&PaneIo<term::Terminal>) -> bool| {
                 let st = win.state.borrow();
-                st.panes.values().next().and_then(|p| Some(p.io.as_ref()?.pty.pid()))
+                st.panes.get(&pane).and_then(|p| p.io.as_ref()).is_some_and(f)
             };
-            let shows = |text: &str| {
+            let runs = |pane: PaneId, pid: u32| io_of(pane, &|io| io.pty.pid() == pid);
+            let shows = |pane: PaneId, text: &str| {
+                io_of(pane, &|io| io.shared.term.lock().replay().windows(text.len()).any(|w| w == text.as_bytes()))
+            };
+            let type_in = |pane: PaneId, text: &[u8]| assert!(io_of(pane, &|io| { io.shared.write(text); true }), "no pane to type in");
+            let running = |pid: u32| {
                 let st = win.state.borrow();
-                let io = st.panes.values().next().and_then(|p| p.io.as_ref());
-                io.is_some_and(|io| io.shared.term.lock().replay().windows(text.len()).any(|w| w == text.as_bytes()))
+                st.panes.iter().find(|(_, p)| p.io.as_ref().is_some_and(|io| io.pty.pid() == pid)).map(|(&pane, _)| pane)
             };
-            let type_in = |text: &[u8]| {
-                let st = win.state.borrow();
-                st.panes.values().next().and_then(|p| p.io.as_ref()).expect("the pane").shared.write(text);
-            };
-            tapust.wait_until("the program's output", || shows("line 30 of the pane"));
-            let pid = running().expect("the program");
-            // As `tapust take PID` asks from outside tapust.
-            let ask = |tapust: &mut Tapust| {
-                let asking = std::thread::spawn(move || crate::handoff::take(Some(pid)));
+            let tabs = || win.state.borrow().session.windows().len();
+            tapust.wait_until("the program's output", || shows(first, "line 30 of the pane"));
+            let pid = win.state.borrow().panes[&first].io.as_ref().expect("the program").pty.pid();
+            // A second pane keeps the window when the first closes.
+            win.command(split());
+            // As `tapust take PID` and `tapust back PID` ask from outside tapust.
+            let ask = |tapust: &mut Tapust, back: bool| {
+                let asking = std::thread::spawn(move || {
+                    if back { crate::handoff::back(Some(pid)) } else { crate::handoff::take(Some(pid)) }
+                });
                 tapust.wait_until("the end of the move", || asking.is_finished());
                 asking.join().unwrap()
             };
 
             // tmux that ends before it takes the program gives it back.
             RELAY_BY_TEST.store(END, Ordering::Relaxed);
-            let ended = ask(&mut tapust);
+            let ended = ask(&mut tapust, false);
             assert!(ended.as_ref().is_err_and(|err| err.starts_with("tmux ended")), "{ended:?}");
-            assert_eq!(running(), Some(pid));
-            type_in(b"back\r");
-            tapust.wait_until("the program back", || shows(&format!("got back {pid}")));
+            assert!(runs(first, pid));
+            type_in(first, b"back\r");
+            tapust.wait_until("the program back", || shows(first, &format!("got back {pid}")));
 
             // tmux that runs the relay takes it with its screen, and the pane
             // shows tmux, where what is typed goes to the program.
             RELAY_BY_TEST.store(RELAY, Ordering::Relaxed);
-            assert_eq!(ask(&mut tapust), Ok(()));
-            assert_ne!(running(), Some(pid), "the pane runs the tmux client");
+            assert_eq!(ask(&mut tapust, false), Ok(()));
+            assert!(!runs(first, pid), "the pane runs the tmux client");
             tapust.wait_until("the screen in tmux", || tmux.screen().contains("line 30 of the pane"));
-            type_in(b"on\r");
+            type_in(first, b"on\r");
             tapust.wait_until("the program in tmux", || tmux.screen().contains(&format!("got on {pid}")));
-            tapust.wait_until("tmux in the pane", || shows(&format!("got on {pid}")));
+            tapust.wait_until("tmux in the pane", || shows(first, &format!("got on {pid}")));
 
-            // Detached in the pane, tmux gives the program back to it, and
-            // its session ends with the relay.
-            type_in(b"\x02d");
-            tapust.wait_until("the program back from tmux", || running() == Some(pid));
-            type_in(b"home\r");
-            tapust.wait_until("the program in the pane", || shows(&format!("got home {pid}")));
+            // tapust back takes it back into the pane, which shows tmux, and
+            // the session ends with the relay.
+            assert_eq!(ask(&mut tapust, true), Ok(()));
+            assert!(runs(first, pid), "the program back in its pane");
+            type_in(first, b"home\r");
+            tapust.wait_until("the program in the pane", || shows(first, &format!("got home {pid}")));
             tapust.wait_until("the session gone", || !tmux.run(&["has-session"]));
+            let records = || {
+                let st = win.state.borrow();
+                st.away.len() + st.moved.len() + st.coming.len()
+            };
+            assert_eq!(records(), 0, "a record of the program back");
+
+            // Detached in the pane, tmux leaves it, and the pane closes,
+            // while the program goes on in tmux.
+            assert_eq!(ask(&mut tapust, false), Ok(()));
+            tapust.wait_until("tmux in the pane", || shows(first, &format!("got home {pid}")) && !runs(first, pid));
+            type_in(first, b"\x02d");
+            tapust.wait_until("the pane closed", || !win.state.borrow().panes.contains_key(&first));
+            assert_eq!(running(pid), None);
+            assert_eq!(records(), 0, "a record of the program after its pane closed");
+            assert!(tmux.run(&["send-keys", "away", "Enter"]), "the session there");
+            tapust.wait_until("the program in tmux", || tmux.screen().contains(&format!("got away {pid}")));
+
+            // tapust back takes it into a new tab, and the session ends.
+            let before = tabs();
+            assert_eq!(ask(&mut tapust, true), Ok(()));
+            let tab = running(pid).expect("the program in a pane");
+            assert_eq!(tabs(), before + 1, "a new tab");
+            assert_eq!(tab_panes(&win), [tab], "the program in the new tab");
+            type_in(tab, b"tab\r");
+            tapust.wait_until("the program in the new tab", || shows(tab, &format!("got tab {pid}")));
+            tapust.wait_until("the session gone", || !tmux.run(&["has-session"]));
+            assert_eq!(records(), 0, "a record of the program in the new tab");
         }
 
         /// What every pane runs in the headless sway: 30 lines of text, then
