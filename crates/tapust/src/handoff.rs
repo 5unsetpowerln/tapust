@@ -65,7 +65,6 @@ pub fn relay_pane(pid: u32) -> Result<(), String> {
     relay(&holder_of(&client::dir()?, pid)?, pid)
 }
 
-/// The socket in `dir` of the process that holds the pane running `pid`.
 /// Has tmux run in the pane running `pid`, or else in the pane this runs
 /// in, as if it had been started there: once this returns, the pane's
 /// program goes on in tmux's session.
@@ -84,6 +83,7 @@ fn own_pane() -> Result<u32, String> {
     u32::try_from(leader).map_err(|_| format!("tapust take finds no session: {}", std::io::Error::last_os_error()))
 }
 
+/// The socket in `dir` of the process that holds the pane running `pid`.
 pub(crate) fn holder_of(dir: &Path, pid: u32) -> Result<PathBuf, String> {
     let holds = |socket: &PathBuf| client::panes(socket).is_ok_and(|panes| panes.iter().any(|pane| pane.pid == pid));
     let holder = client::sockets_in(dir).into_iter().find(holds);
