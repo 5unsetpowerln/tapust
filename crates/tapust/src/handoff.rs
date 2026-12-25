@@ -1091,9 +1091,9 @@ pub(crate) mod tests {
     pub(crate) struct Tmux {
         socket: PathBuf,
         /// The wsl.exe that runs the server in the foreground, as tapust's
-        /// does.
+        /// does, if the test started the server.
         #[cfg(windows)]
-        server: std::process::Child,
+        server: Option<std::process::Child>,
     }
 
     impl Tmux {
@@ -1124,6 +1124,13 @@ pub(crate) mod tests {
             tmux
         }
 
+        /// The server of WSL's tmux at `socket`, which another started, and
+        /// which ends when dropped.
+        #[cfg(windows)]
+        fn at(socket: PathBuf) -> Tmux {
+            Tmux { socket, server: None }
+        }
+
         /// A server of WSL's tmux at `socket`, which runs in a wsl.exe of its
         /// own without a window, reads no configuration, and stays until
         /// dropped: a server in the foreground keeps no exit-empty.
@@ -1135,7 +1142,7 @@ pub(crate) mod tests {
             command.args(["-e", "tmux", "-S"]).arg(&socket).args(["-f", "/dev/null", "-D"]);
             command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-            let tmux = Tmux { socket, server: command.spawn().expect("wsl.exe runs") };
+            let tmux = Tmux { socket, server: Some(command.spawn().expect("wsl.exe runs")) };
             // WSL may take its time to start.
             let deadline = Instant::now() + Duration::from_secs(30);
             while !tmux.run(&["-N", "start-server"]) {
@@ -1178,11 +1185,78 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = self.command().arg("kill-server").output();
             #[cfg(windows)]
-            {
-                let _ = self.server.kill();
-                let _ = self.server.wait();
+            if let Some(server) = &mut self.server {
+                let _ = server.kill();
+                let _ = server.wait();
             }
         }
+    }
+
+    /// tapust take turns the pane into a client of tmux in WSL, which shows
+    /// the program moved there; detached, the client goes, while the program
+    /// stays in tmux.
+    #[cfg(windows)]
+    #[test]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs WSL's tmux and PowerShell")]
+    fn the_pane_turns_into_a_tmux_client() {
+        // tmux in WSL finds its server under TMUX_TMPDIR, which WSL passes on
+        // from the test run with a directory of its own.
+        let tmpdir = format!("/tmp/tapust-test-{}-client", std::process::id());
+        assert!(Command::new("wsl.exe").args(["-e", "mkdir", "-p", &tmpdir]).status().expect("wsl.exe runs").success());
+        let ran = Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", "handoff::tests::pane_turned_into_a_tmux_client", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("TMUX_TMPDIR", &tmpdir)
+            .env("WSLENV", "TMUX_TMPDIR")
+            .env(control::TEST_PIPES, sockets_dir("client"))
+            .output()
+            .expect("the test runs");
+        let said = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        assert!(ran.status.success(), "{said}");
+    }
+
+    /// The test above, with tmux's server under TMUX_TMPDIR.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "the_pane_turns_into_a_tmux_client runs it with a tmux of its own"]
+    fn pane_turned_into_a_tmux_client() {
+        let tmpdir = std::env::var("TMUX_TMPDIR").expect("the test's tmux directory");
+        let uid = Command::new("wsl.exe").args(["-e", "id", "-u"]).output().expect("wsl.exe runs");
+        let uid = String::from_utf8_lossy(&uid.stdout).trim().to_owned();
+        // What tapust's tmux finds without -S, named for the test's own.
+        let tmux = Tmux::at(PathBuf::from(format!("{tmpdir}/tmux-{uid}/default")));
+        let sockets = client::dir().expect("the pipes");
+        let io = PaneIo::start(typed::shell(), term::Terminal::new(80, 24, 1000), || {}).unwrap();
+        let (pid, shared) = (io.pty.pid(), io.shared.clone());
+        let program = Watch::new(pid);
+        let holder = OnePane(Arc::new(Mutex::new(Some(io))));
+        control::bind(&sockets.join("holder.sock"), holder.clone()).unwrap();
+        shared.write(format!("{}\r", typed::LINES).as_bytes());
+        wait_for_text(&shared, "line 30 of the pane");
+
+        // The pane runs tmux as the window has it run there.
+        RELAY_BY_TEST.store(RELAY, Ordering::Relaxed);
+        let argv = tmux_command(pid).expect("tmux's command");
+        let pty = Pty::spawn(crate::pty::Program::Argv(argv), true, 100, 30, (8, 16), Path::new(r"C:\")).unwrap();
+        let pane = PaneIo::start(pty, term::Terminal::new(100, 30, 1000), || {}).unwrap();
+        let client = Watch::new(pane.pty.pid());
+        // WSL may take its time to start.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !contains(&pane.shared.term.lock().replay(), "line 30 of the pane") {
+            assert!(Instant::now() < deadline, "the program's screen did not come into the pane in 30 s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        wait_until("the holder letting the pane go", || holder.0.lock().is_none());
+        pane.shared.write(format!("{}\r", typed::pid_after("typed")).as_bytes());
+        wait_for_text(&pane.shared, &format!("typed {pid}"));
+
+        // Detached, the client goes, and the program stays in tmux.
+        assert!(tmux.run(&["detach-client"]), "tmux detached the client");
+        assert!(client.ended_within(Duration::from_secs(10)), "the client went");
+        assert!(!program.ended_within(Duration::from_secs(1)), "the program ended with the client");
+        assert!(tmux.run(&["send-keys", &typed::pid_after("after"), "Enter"]));
+        tmux.wait_for(&format!("after {pid}"));
+        drop(tmux);
+        assert!(program.ended_within(Duration::from_secs(10)), "the program ended with tmux's server");
     }
 
     /// The socket of a tmux server of the test `test`'s own.
