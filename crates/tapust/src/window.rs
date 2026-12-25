@@ -3577,76 +3577,21 @@ mod tests {
         assert!(!held.pressed(b, false), "the focus lost lets it go");
     }
 
-    /// A key held down repeats its `-r` binding past the repeat time, also
-    /// when its repeats come as presses without a release (a compositor or
-    /// an input method repeating keys itself, which winit does not mark),
-    /// as in the GTK version: prefix and L held move the divider each time.
-    /// Tests that run tapust in a headless sway, which only Linux has.
+    /// Tests of moving panes, which run tapust's windows in a headless sway.
     #[cfg(target_os = "linux")]
-    mod sway {
+    mod display {
         use super::*;
         use crate::headless::{self, Tapust};
 
         #[test]
         #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
-        fn a_held_key_repeats_its_binding() {
-            headless::run("window::tests::sway::held_key_in_sway");
-        }
-
-        #[test]
-        #[ignore = "run in a headless sway by a_held_key_repeats_its_binding"]
-        fn held_key_in_sway() {
-            use winit::keyboard::{KeyCode, KeyLocation};
-            let mut tapust = Tapust::start(COMMAND, None);
-            let win = first_window(&tapust);
-            win.command(split());
-            tapust.wait_until("the split shown", || placed(&win).len() == 2);
-            let pane = win.state.borrow().session.active_pane();
-            let divider = || win.geometry.borrow().dividers[0].rect.0;
-            // A press as the keyboard handler makes it, through the held key.
-            let press = |text: &str, code: KeyCode, mods: ModifiersState| {
-                let press = Press {
-                    key: Key::Character(text.into()),
-                    code: Some(code),
-                    location: KeyLocation::Standard,
-                    mods,
-                    consumed: mods & ModifiersState::SHIFT,
-                    unshifted: text.to_lowercase().chars().next(),
-                };
-                let repeat = win.held_key.pressed(PhysicalKey::Code(code), false);
-                win.key(pane, press, None, repeat);
-            };
-            press("b", KeyCode::KeyB, ModifiersState::CONTROL);
-            win.held_key.released(PhysicalKey::Code(KeyCode::KeyB));
-            // After the prefix keys are commands, which no input method takes.
-            assert!(!win.ime_on.get(), "the input method is off after the prefix");
-            let start = divider();
-            press("L", KeyCode::KeyL, ModifiersState::SHIFT);
-            tapust.wait_until("the first resize", || divider() != start);
-            let step = divider() - start;
-            assert!(step > 0, "prefix L moves the divider right");
-            // Past tmux's repeat time, as a key's first repeat comes after its delay.
-            std::thread::sleep(Duration::from_millis(700));
-            for _ in 0..3 {
-                press("L", KeyCode::KeyL, ModifiersState::SHIFT);
-            }
-            win.held_key.released(PhysicalKey::Code(KeyCode::KeyL));
-            // Each resize moves the divider by the same cells, give or take a
-            // pixel of rounding.
-            tapust.wait_until("three more resizes", || (divider() - start - 4 * step).abs() <= 3);
-            // The repeat time over, keys are text again.
-            tapust.wait_until("the input method back on", || win.ime_on.get());
-        }
-
-        #[test]
-        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
         fn a_pane_is_handed_over_to_another_process() {
-            headless::run("window::tests::sway::pane_handed_over_in_sway");
+            headless::run("window::tests::display::pane_handed_over_in_a_display");
         }
 
         #[test]
         #[ignore = "run in a headless sway by a_pane_is_handed_over_to_another_process"]
-        fn pane_handed_over_in_sway() {
+        fn pane_handed_over_in_a_display() {
             use crate::control::client;
 
             let mut tapust = Tapust::start(COMMAND, None);
@@ -3714,12 +3659,12 @@ mod tests {
         /// ends before it takes the program gives it back.
         #[test]
         fn a_pane_moves_into_tmux() {
-            headless::run("window::tests::sway::pane_moved_into_tmux_in_sway");
+            headless::run("window::tests::display::pane_moved_into_tmux_in_a_display");
         }
 
         #[test]
         #[ignore = "run in a headless sway by a_pane_moves_into_tmux"]
-        fn pane_moved_into_tmux_in_sway() {
+        fn pane_moved_into_tmux_in_a_display() {
             use std::os::unix::fs::DirBuilderExt;
             use std::sync::atomic::Ordering;
 
@@ -3818,18 +3763,18 @@ mod tests {
 
         /// What every pane runs in the headless sway: 30 lines of text, then
         /// nothing while the test runs.
-        const COMMAND: &str = "printf 'line %s of the pane\\n' $(seq 30); exec sleep 60";
+        pub(super) const COMMAND: &str = "printf 'line %s of the pane\\n' $(seq 30); exec sleep 60";
 
-        fn first_window(tapust: &Tapust) -> Rc<Window> {
+        pub(super) fn first_window(tapust: &Tapust) -> Rc<Window> {
             tapust.app().windows()[0].clone()
         }
 
-        fn split() -> Command {
+        pub(super) fn split() -> Command {
             Command::SplitWindow { horizontal: true, before: false, full: false, cwd_of_active: true }
         }
 
         /// The panes of the window's current tab.
-        fn tab_panes(win: &Window) -> Vec<PaneId> {
+        pub(super) fn tab_panes(win: &Window) -> Vec<PaneId> {
             let st = win.state.borrow();
             let mut panes = Vec::new();
             st.session.tree(st.session.current()).expect("the current tab").0.leaves(&mut panes);
@@ -3837,8 +3782,71 @@ mod tests {
         }
 
         /// The panes the window lays out.
-        fn placed(win: &Window) -> Vec<PaneId> {
+        pub(super) fn placed(win: &Window) -> Vec<PaneId> {
             win.geometry.borrow().panes.iter().map(|(id, _)| *id).collect()
+        }
+    }
+
+    /// A key held down repeats its `-r` binding past the repeat time, also
+    /// when its repeats come as presses without a release (a compositor or
+    /// an input method repeating keys itself, which winit does not mark),
+    /// as in the GTK version: prefix and L held move the divider each time.
+    /// Tests that run tapust in a headless sway, which only Linux has.
+    #[cfg(target_os = "linux")]
+    mod sway {
+        use super::display::{COMMAND, first_window, placed, split, tab_panes};
+        use super::*;
+        use crate::headless::{self, Tapust};
+
+        #[test]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+        fn a_held_key_repeats_its_binding() {
+            headless::run("window::tests::sway::held_key_in_sway");
+        }
+
+        #[test]
+        #[ignore = "run in a headless sway by a_held_key_repeats_its_binding"]
+        fn held_key_in_sway() {
+            use winit::keyboard::{KeyCode, KeyLocation};
+            let mut tapust = Tapust::start(COMMAND, None);
+            let win = first_window(&tapust);
+            win.command(split());
+            tapust.wait_until("the split shown", || placed(&win).len() == 2);
+            let pane = win.state.borrow().session.active_pane();
+            let divider = || win.geometry.borrow().dividers[0].rect.0;
+            // A press as the keyboard handler makes it, through the held key.
+            let press = |text: &str, code: KeyCode, mods: ModifiersState| {
+                let press = Press {
+                    key: Key::Character(text.into()),
+                    code: Some(code),
+                    location: KeyLocation::Standard,
+                    mods,
+                    consumed: mods & ModifiersState::SHIFT,
+                    unshifted: text.to_lowercase().chars().next(),
+                };
+                let repeat = win.held_key.pressed(PhysicalKey::Code(code), false);
+                win.key(pane, press, None, repeat);
+            };
+            press("b", KeyCode::KeyB, ModifiersState::CONTROL);
+            win.held_key.released(PhysicalKey::Code(KeyCode::KeyB));
+            // After the prefix keys are commands, which no input method takes.
+            assert!(!win.ime_on.get(), "the input method is off after the prefix");
+            let start = divider();
+            press("L", KeyCode::KeyL, ModifiersState::SHIFT);
+            tapust.wait_until("the first resize", || divider() != start);
+            let step = divider() - start;
+            assert!(step > 0, "prefix L moves the divider right");
+            // Past tmux's repeat time, as a key's first repeat comes after its delay.
+            std::thread::sleep(Duration::from_millis(700));
+            for _ in 0..3 {
+                press("L", KeyCode::KeyL, ModifiersState::SHIFT);
+            }
+            win.held_key.released(PhysicalKey::Code(KeyCode::KeyL));
+            // Each resize moves the divider by the same cells, give or take a
+            // pixel of rounding.
+            tapust.wait_until("three more resizes", || (divider() - start - 4 * step).abs() <= 3);
+            // The repeat time over, keys are text again.
+            tapust.wait_until("the input method back on", || win.ime_on.get());
         }
 
         /// The pane's program printed COMMAND's last line.
