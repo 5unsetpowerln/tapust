@@ -7,7 +7,6 @@
 //! new tab.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
@@ -194,18 +193,9 @@ impl Window {
         (cols, rows, cell): (u16, u16, (u32, u32)),
         cwd: &Path,
     ) -> Result<PaneIo<term::Terminal>, String> {
-        let mut argv: Vec<OsString> = vec!["tmux".into(), "new-session".into()];
-        // The relay finds the program where this process has its socket,
-        // whatever the server's environment.
-        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let mut set = OsString::from("XDG_RUNTIME_DIR=");
-            set.push(dir);
-            argv.extend(["-e".into(), set]);
-        }
-        argv.push("--".into());
-        argv.extend(crate::handoff::relay_command(pid).map_err(|err| format!("cannot find tapust: {err}"))?);
-        let blink = self.app.config().cursor_style_blink.unwrap_or(true);
         let fail = |err: std::io::Error| format!("cannot run tmux: {err}");
+        let argv = crate::handoff::tmux_command(pid).map_err(fail)?;
+        let blink = self.app.config().cursor_style_blink.unwrap_or(true);
         let pty = Pty::spawn(Program::Argv(argv), blink, cols, rows, cell, cwd).map_err(fail)?;
         PaneIo::start(pty, self.new_terminal(cols, rows), move || mainloop::call(move || crate::app::wake(pane)))
             .map_err(fail)

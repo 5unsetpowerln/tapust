@@ -14,5 +14,9 @@ At run time, on Linux:
 - `xdg-open`, which opens links and the configuration file
 - A notification server on the session's D-Bus, for desktop notifications
 
+At run time, on Windows, `tapust take` needs WSL with `tmux` in its
+default distribution.
+
 The tests also run `/bin/sh`, `bash`, `fish`, `tmux` (3.6), `timeout`,
-`pkill` and `sway` (`TAPUST_TEST_SWAY` names another).
+`pkill` and `sway` (`TAPUST_TEST_SWAY` names another); on Windows,
+`cmd.exe`, `powershell.exe`, and WSL with `tmux` (3.5).

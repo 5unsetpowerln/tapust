@@ -11,7 +11,6 @@ mod config;
 mod control;
 mod copy;
 mod edit;
-#[cfg(unix)]
 mod handoff;
 mod icon;
 #[cfg(all(test, target_os = "linux"))]
@@ -44,15 +43,11 @@ use std::path::PathBuf;
 
 use winit::event_loop::EventLoop;
 
-#[cfg(unix)]
 const USAGE: &str = "usage: tapust [--fork] [--load-layout FILE | -e PROGRAM [ARGS...]]
        tapust --save-layout FILE
        tapust panes
        tapust take [PID]
        tapust back [PID]";
-#[cfg(windows)]
-const USAGE: &str = "usage: tapust [--fork] [--load-layout FILE | -e PROGRAM [ARGS...]]
-       tapust --save-layout FILE";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq)]
@@ -64,19 +59,15 @@ enum Cli {
     /// Ask the tapust running this pane to write its layout to the file.
     SaveLayout(PathBuf),
     /// List the panes of this user's tapust processes.
-    #[cfg(unix)]
     Panes,
     /// Run tmux in the pane running the process, or in the pane this runs
     /// in, as if it had been started there.
-    #[cfg(unix)]
     Take(Option<u32>),
     /// Take the program of the process, or of the pane this runs in, back
     /// from tmux to tapust.
-    #[cfg(unix)]
     Back(Option<u32>),
     /// Relay between this terminal and the pane running the process, as
     /// tapust has a tmux pane do.
-    #[cfg(unix)]
     Relay(u32),
 }
 
@@ -85,17 +76,11 @@ fn parse_args(args: &[OsString]) -> Option<Cli> {
     let (command, layout) = match &args[usize::from(fork)..] {
         [] => (None, None),
         [flag, file] if flag == "--save-layout" && !fork => return Some(Cli::SaveLayout(file.into())),
-        #[cfg(unix)]
         [word] if word == "panes" && !fork => return Some(Cli::Panes),
-        #[cfg(unix)]
         [word] if word == "take" && !fork => return Some(Cli::Take(None)),
-        #[cfg(unix)]
         [word, pid] if word == "take" && !fork => return pid.to_str()?.parse().ok().map(|pid| Cli::Take(Some(pid))),
-        #[cfg(unix)]
         [word] if word == "back" && !fork => return Some(Cli::Back(None)),
-        #[cfg(unix)]
         [word, pid] if word == "back" && !fork => return pid.to_str()?.parse().ok().map(|pid| Cli::Back(Some(pid))),
-        #[cfg(unix)]
         [word, pid] if word == "relay" && !fork => return pid.to_str()?.parse().ok().map(Cli::Relay),
         [flag, file] if flag == "--load-layout" => (None, Some(file.into())),
         [flag, program @ ..] if flag == "-e" && !program.is_empty() => (Some(program.to_vec()), None),
@@ -182,13 +167,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (command, layout) = match parse_args(&args).ok_or(USAGE)? {
         Cli::SaveLayout(file) => return answered(control::save_layout(&file)),
-        #[cfg(unix)]
         Cli::Panes => return answered(handoff::list()),
-        #[cfg(unix)]
         Cli::Take(pid) => return answered(handoff::take(pid)),
-        #[cfg(unix)]
         Cli::Back(pid) => return answered(handoff::back(pid)),
-        #[cfg(unix)]
         Cli::Relay(pid) => return answered(handoff::relay_pane(pid)),
         // Read before anything starts, so that a bad file is all that happens.
         Cli::Run { fork: false, command, layout } => {
@@ -240,17 +221,11 @@ mod tests {
         assert_eq!(parse(&["--fork"]), run(true, None, None));
         assert_eq!(parse(&["--fork", "--load-layout", "f"]), run(true, None, Some("f")));
         assert_eq!(parse(&["--fork", "-e", "--fork"]), run(true, Some(&["--fork"]), None));
-        #[cfg(unix)]
         assert_eq!(parse(&["panes"]), Some(Cli::Panes));
-        #[cfg(unix)]
         assert_eq!(parse(&["relay", "42"]), Some(Cli::Relay(42)));
-        #[cfg(unix)]
         assert_eq!(parse(&["take"]), Some(Cli::Take(None)));
-        #[cfg(unix)]
         assert_eq!(parse(&["take", "42"]), Some(Cli::Take(Some(42))));
-        #[cfg(unix)]
         assert_eq!(parse(&["back"]), Some(Cli::Back(None)));
-        #[cfg(unix)]
         assert_eq!(parse(&["back", "42"]), Some(Cli::Back(Some(42))));
         let bad: [&[&str]; 22] = [
             &["-e"],

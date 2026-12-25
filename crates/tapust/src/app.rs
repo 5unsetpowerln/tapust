@@ -540,25 +540,21 @@ impl control::Host for Control {
         self.0.upgrade().ok_or("tapust is ending")?.layout().write(path)
     }
 
-    #[cfg(unix)]
     fn panes(&self) -> Vec<control::PaneInfo> {
         let windows = self.0.upgrade().map(|app| app.windows()).unwrap_or_default();
         windows.iter().flat_map(|window| window.handoff_panes()).collect()
     }
 
-    #[cfg(unix)]
     fn give(&self, pid: u32) -> Result<crate::pty::Handoff, String> {
         let windows = self.0.upgrade().ok_or("tapust is ending")?.windows();
         windows.iter().find_map(|window| window.give_pane(pid)).unwrap_or_else(|| Err(format!("no pane runs {pid}")))
     }
 
-    #[cfg(unix)]
     fn settle(&self, pid: u32, taken: bool) {
         let windows = self.0.upgrade().map(|app| app.windows()).unwrap_or_default();
         let _ = windows.iter().any(|window| window.settle_pane(pid, taken));
     }
 
-    #[cfg(unix)]
     fn tmux(&self, pid: u32) -> Result<control::Moving, String> {
         let windows = self.0.upgrade().ok_or("tapust is ending")?.windows();
         windows.iter().find_map(|window| window.tmux_pane(pid)).unwrap_or_else(|| Err(format!("no pane runs {pid}")))
@@ -567,7 +563,6 @@ impl control::Host for Control {
     /// The window whose pane shows tmux for the program takes it back into
     /// that pane; else it comes into a new tab of the focused window, or
     /// else of the first.
-    #[cfg(unix)]
     fn back(&self, pid: u32) -> Result<control::Moving, String> {
         let windows = self.0.upgrade().ok_or("tapust is ending")?.windows();
         if windows.iter().any(|window| window.runs(pid)) {
@@ -583,7 +578,6 @@ impl control::Host for Control {
 
 /// Runs `f` on the main thread with the window of `pane`, if it still has
 /// one.
-#[cfg(unix)]
 pub fn with_window_of(pane: PaneId, f: impl FnOnce(&Rc<Window>) + Send + 'static) {
     mainloop::call(move || {
         let app = APP.with(|a| a.borrow().clone());
@@ -595,7 +589,6 @@ pub fn with_window_of(pane: PaneId, f: impl FnOnce(&Rc<Window>) + Send + 'static
 
 /// Runs `f` on the main thread with the window that waits for the program
 /// `pid` to come back, if one does.
-#[cfg(unix)]
 pub fn with_window_awaiting(pid: u32, f: impl FnOnce(&Rc<Window>) + Send + 'static) {
     mainloop::call(move || {
         let app = APP.with(|a| a.borrow().clone());

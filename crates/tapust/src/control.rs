@@ -1,9 +1,10 @@
 //! Requests to the tapust running the panes, over a Unix socket (on
 //! Windows, a named pipe) whose path the panes get in TAPUST_SOCKET:
-//! `tapust --save-layout FILE` asks it to write its layout there. On Unix
-//! the socket is $XDG_RUNTIME_DIR/tapust/PID.sock, where the user's other
-//! processes find it too: it lists tapust's panes and hands one over to
-//! another process, which goes on with its program.
+//! `tapust --save-layout FILE` asks it to write its layout there. The
+//! socket is $XDG_RUNTIME_DIR/tapust/PID.sock, or on Windows the pipe
+//! \\.\pipe\tapust\PID, where the user's other processes find it too: it
+//! lists tapust's panes and hands one over to another process, which goes
+//! on with its program.
 //!
 //! A request is one line:
 //!
@@ -20,6 +21,10 @@
 //!   client sends `started` once the pane runs there: then the pane goes
 //!   without hanging up its program. Without `taken` or `started`, the pane
 //!   goes on, so that a client that fails on the way leaves it running.
+//!   On Windows the line goes on with the values of the copies of the
+//!   pane's handles that the holder made in the client: the pseudoconsole's
+//!   input and output pipes, its signal pipe, reference and conhost process,
+//!   and the program's process.
 //! - `tmux PID` has tmux run in the pane running PID, as if it had been
 //!   started there, which moves the pane's program into the session it
 //!   makes. It is answered `ok` once the program moved, or `error REASON`.
@@ -36,7 +41,6 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-#[cfg(unix)]
 use crate::pty::Handoff;
 use crate::{layout, mainloop};
 
@@ -57,43 +61,35 @@ pub trait Host {
     /// Writes the layout to `path`.
     fn save_layout(&self, path: &Path) -> Result<(), String>;
     /// The panes whose programs run.
-    #[cfg(unix)]
     fn panes(&self) -> Vec<PaneInfo>;
     /// Stops the pane running `pid` for another process.
-    #[cfg(unix)]
     fn give(&self, pid: u32) -> Result<Handoff, String>;
     /// Ends the handoff of the pane running `pid`: taken, the pane goes
     /// without hanging up its program; else it goes on. It is taken once
     /// the client was answered and runs the pane, so a process may end once
     /// it let go.
-    #[cfg(unix)]
     fn settle(&self, pid: u32, taken: bool);
     /// Runs tmux in the pane running `pid`, as if it had been started
     /// there, which moves the pane's program into the session it makes.
-    #[cfg(unix)]
     fn tmux(&self, pid: u32) -> Result<Moving, String> {
         Err(format!("this process cannot run tmux in the pane of {pid}"))
     }
     /// Takes the program `pid` back from tmux, into the pane it came from
     /// if that still shows tmux, or else into a new tab.
-    #[cfg(unix)]
     fn back(&self, pid: u32) -> Result<Moving, String> {
         Err(format!("this process cannot take {pid} back"))
     }
     /// The socket of the process that the relay holding the program `pid`
     /// took it from.
-    #[cfg(unix)]
     fn origin(&self, pid: u32) -> Result<PathBuf, String> {
         Err(format!("{pid} is not in tmux"))
     }
 }
 
 /// Tells once whether a program moved, into tmux or back, or why not.
-#[cfg(unix)]
 pub type Moving = std::sync::mpsc::Receiver<Result<(), String>>;
 
 /// A pane as `list` gives it.
-#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaneInfo {
     /// Its program's process, which names the pane wherever it goes.
@@ -105,7 +101,6 @@ pub struct PaneInfo {
     pub title: String,
 }
 
-#[cfg(unix)]
 impl PaneInfo {
     /// The pane's line in the answer to `list`.
     fn line(&self) -> Vec<u8> {
@@ -140,13 +135,12 @@ pub fn listen(host: impl Host + 'static) -> Result<(), String> {
 /// Listens for requests on a thread of its own, which has `host` answer
 /// them on the threads of the clients: for a process with no windows,
 /// whose host keeps what it holds behind locks of its own.
-#[cfg(unix)]
 pub fn listen_threaded(host: impl Host + Send + Sync + 'static) -> Result<(), String> {
     sys::listen(host)
 }
 
 /// Answers the clients of a socket at `path` with `host`, as `listen` does.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn bind(path: &Path, host: impl Host + Send + Sync + 'static) -> std::io::Result<()> {
     sys::bind(path, host)
 }
@@ -175,12 +169,10 @@ impl Host for MainThread {
         on_main_thread(move |host| host.save_layout(&path))
     }
 
-    #[cfg(unix)]
     fn panes(&self) -> Vec<PaneInfo> {
         on_main_thread(|host| Ok(host.panes())).unwrap_or_default()
     }
 
-    #[cfg(unix)]
     fn give(&self, pid: u32) -> Result<Handoff, String> {
         let given = on_main_thread(move |host| host.give(pid));
         if given.is_err() {
@@ -190,7 +182,6 @@ impl Host for MainThread {
         given
     }
 
-    #[cfg(unix)]
     fn settle(&self, pid: u32, taken: bool) {
         let _ = on_main_thread(move |host| {
             host.settle(pid, taken);
@@ -198,17 +189,14 @@ impl Host for MainThread {
         });
     }
 
-    #[cfg(unix)]
     fn tmux(&self, pid: u32) -> Result<Moving, String> {
         on_main_thread(move |host| host.tmux(pid))
     }
 
-    #[cfg(unix)]
     fn back(&self, pid: u32) -> Result<Moving, String> {
         on_main_thread(move |host| host.back(pid))
     }
 
-    #[cfg(unix)]
     fn origin(&self, pid: u32) -> Result<PathBuf, String> {
         on_main_thread(move |host| host.origin(pid))
     }
@@ -218,15 +206,10 @@ impl Host for MainThread {
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
     SaveLayout(PathBuf),
-    #[cfg(unix)]
     List,
-    #[cfg(unix)]
     Give(u32),
-    #[cfg(unix)]
     Tmux(u32),
-    #[cfg(unix)]
     Back(u32),
-    #[cfg(unix)]
     Origin(u32),
 }
 
@@ -236,11 +219,9 @@ fn parse_request(line: &[u8]) -> Option<Request> {
         let path = layout::path_from_bytes(layout::decode(path)?)?;
         return path.is_absolute().then_some(Request::SaveLayout(path));
     }
-    #[cfg(unix)]
     if line == b"list" {
         return Some(Request::List);
     }
-    #[cfg(unix)]
     if let Some((word, pid)) = std::str::from_utf8(line).ok().and_then(|line| line.split_once(' ')) {
         let pid = pid.parse().ok()?;
         return match word {
@@ -263,31 +244,64 @@ fn serve(stream: &sys::Stream, host: &dyn Host) {
     };
     match request {
         Ok(Request::SaveLayout(path)) => answer(stream, host.save_layout(&path)),
-        #[cfg(unix)]
-        Ok(Request::List) => sys::list(stream, host),
-        #[cfg(unix)]
-        Ok(Request::Give(pid)) => sys::give(stream, host, pid),
+        Ok(Request::List) => list(stream, host),
+        Ok(Request::Give(pid)) => give(stream, host, pid),
         // A move takes its time on this thread, not on the host's.
-        #[cfg(unix)]
         Ok(Request::Tmux(pid)) => answer(stream, awaited(host.tmux(pid), "the pane went before tmux took it")),
-        #[cfg(unix)]
         Ok(Request::Back(pid)) => answer(stream, awaited(host.back(pid), "tapust went before the program came back")),
-        #[cfg(unix)]
         Ok(Request::Origin(pid)) => answer_path(stream, host.origin(pid)),
         Err(err) => answer(stream, Err(err)),
     }
 }
 
+/// Where a test's processes have their pipes, instead of \\.\pipe\tapust.
+#[cfg(all(test, windows))]
+pub(crate) const TEST_PIPES: &str = "TAPUST_TEST_PIPES";
+
+/// Answers `list` with the panes of `host`.
+fn list(mut stream: &sys::Stream, host: &dyn Host) {
+    let mut out = b"ok\n".to_vec();
+    for pane in host.panes() {
+        out.extend(pane.line());
+    }
+    let _ = stream.write_all(&out);
+}
+
+/// Answers `give PID`: the pane's PTY master and state, then `ok` once the
+/// client took them. The pane goes once the client started it.
+fn give(stream: &sys::Stream, host: &dyn Host, pid: u32) {
+    let Handoff { master, cols, rows, pending, replay } = match host.give(pid) {
+        Ok(handoff) => handoff,
+        Err(err) => return answer(stream, Err(err)),
+    };
+    let header = format!("ok {cols} {rows} {} {}", pending.len(), replay.len());
+    // The client gets copies of its own: ours go once sent.
+    let sent = sys::send_master(stream, &header, master).and_then(|()| {
+        let mut writer = stream;
+        writer.write_all(&pending)?;
+        writer.write_all(&replay)
+    });
+    let _ = stream.set_read_timeout(Some(sys::TAKING));
+    let heard = |expected: &[u8]| {
+        let mut line = Vec::new();
+        BufReader::new(stream).read_until(b'\n', &mut line).is_ok() && line == expected
+    };
+    let taken = sent.is_ok() && heard(b"taken\n");
+    // A client that goes before it tells that the pane runs there, as one
+    // that failed on the way, leaves it here, where the PTY stayed open.
+    let mut writer = stream;
+    let started = taken && writer.write_all(b"ok\n").is_ok() && heard(b"started\n");
+    host.settle(pid, started);
+}
+
 /// Waits for the end of a move, into tmux or back: `unanswered` if the
 /// mover went without telling.
-#[cfg(unix)]
 fn awaited(moving: Result<Moving, String>, unanswered: &str) -> Result<(), String> {
     moving?.recv().unwrap_or_else(|_| Err(unanswered.to_owned()))
 }
 
 /// Writes `ok PATH`, the path escaped as in the layout file, or `error
 /// REASON`.
-#[cfg(unix)]
 fn answer_path(mut stream: &sys::Stream, path: Result<PathBuf, String>) {
     let bytes = path.and_then(|path| {
         layout::path_bytes(&path).map(<[u8]>::to_vec).ok_or_else(|| format!("{} is not Unicode", path.display()))
@@ -338,29 +352,22 @@ fn request(mut stream: impl Read + Write, file: &Path) -> Result<(), Result<Stri
 }
 
 /// What a process that takes a pane over asks of the pane's holder.
-#[cfg(unix)]
 pub mod client {
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
 
     use super::{Handoff, PaneInfo, sys};
     use crate::layout;
 
-    /// $XDG_RUNTIME_DIR/tapust, where each process that holds panes has
-    /// its socket.
+    /// Where each process that holds panes has its socket:
+    /// $XDG_RUNTIME_DIR/tapust, or on Windows \\.\pipe\tapust.
     pub fn dir() -> Result<PathBuf, String> {
         sys::dir()
     }
 
     /// The sockets in `dir`.
     pub fn sockets_in(dir: &Path) -> Vec<PathBuf> {
-        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-        let mut sockets: Vec<PathBuf> =
-            entries.map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext == "sock")).collect();
-        sockets.sort();
-        sockets
+        sys::sockets_in(dir)
     }
 
     /// The panes the process at `socket` holds.
@@ -442,11 +449,11 @@ pub mod client {
 
     /// A pane its holder stopped for this process, until `confirm`; dropped,
     /// it goes on with its holder.
-    pub struct Taking(UnixStream);
+    pub struct Taking(sys::Stream);
 
     /// A pane its holder stopped for good, which it goes on with if this is
     /// dropped before `started`.
-    pub struct Taken(UnixStream);
+    pub struct Taken(sys::Stream);
 
     /// Asks the process at `socket` for its pane running `pid`: its PTY and
     /// state, which are the caller's to make ready before `confirm`.
@@ -454,18 +461,18 @@ pub mod client {
         let fail = |err: std::io::Error| format!("cannot take {pid} from {}: {err}", socket.display());
         let mut stream = sys::connect(socket).map_err(fail)?;
         stream.write_all(format!("give {pid}\n").as_bytes()).map_err(fail)?;
-        let (first, master) = recv_with_fd(&stream).map_err(fail)?;
+        let (first, sent) = sys::recv_first(&stream).map_err(fail)?;
         let mut reader = BufReader::new(std::io::Cursor::new(first).chain(&stream));
         let mut line = Vec::new();
         reader.read_until(b'\n', &mut line).map_err(fail)?;
         let header = std::str::from_utf8(&line).ok().and_then(|l| l.strip_suffix('\n')?.strip_prefix("ok "));
         let Some(header) = header else { return Err(refusal(&line)) };
-        let mut fields = header.split(' ').map(str::parse::<usize>);
-        let mut next = || fields.next().and_then(Result::ok);
+        let mut fields = header.split(' ');
+        let mut next = || fields.next().and_then(|field| field.parse::<usize>().ok());
         let (Some(cols), Some(rows), Some(pending), Some(replay)) = (next(), next(), next(), next()) else {
             return Err(format!("{} answered {header:?}", socket.display()));
         };
-        let master = master.ok_or_else(|| format!("{} sent no PTY", socket.display()))?;
+        let master = sys::master_from(sent, fields).ok_or_else(|| format!("{} sent no PTY", socket.display()))?;
         let mut bytes = vec![0; pending + replay];
         reader.read_exact(&mut bytes).map_err(fail)?;
         drop(reader);
@@ -506,70 +513,41 @@ pub mod client {
         line.trim_end_matches('\n').strip_prefix("error ").unwrap_or("no answer").to_owned()
     }
 
-    /// Reads what came first, with the fd sent with it.
-    fn recv_with_fd(stream: &UnixStream) -> std::io::Result<(Vec<u8>, Option<OwnedFd>)> {
-        let mut buf = vec![0u8; 1 << 16];
-        // u64s for the alignment of the control message's header.
-        let mut control = [0u64; 4];
-        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-        // SAFETY: a message of zeros is empty; its buffers are set below.
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr().cast();
-        msg.msg_controllen = size_of_val(&control) as _;
-        let n = loop {
-            // SAFETY: the message points at live buffers of the sizes it gives.
-            let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
-            if n >= 0 {
-                break n as usize;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err);
-            }
-        };
-        buf.truncate(n);
-        let mut fd = None;
-        // SAFETY: the headers the kernel wrote in the control buffer, and
-        // the fds they carry, which this process now owns.
-        unsafe {
-            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-            while !cmsg.is_null() {
-                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                    let raw = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>());
-                    fd = Some(OwnedFd::from_raw_fd(raw));
-                }
-                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
-            }
-        }
-        Ok((buf, fd))
-    }
 }
 
 #[cfg(unix)]
 mod sys {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+    use std::io::Write;
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{Handoff, Host, PATH, answer, path, serve};
+    use super::{Host, PATH, path, serve};
+    use crate::pty::Master;
 
     pub type Stream = UnixStream;
 
     /// How long a client may take to send its request.
     const REQUEST: Duration = Duration::from_secs(1);
     /// How long a pane given waits for its taker, and the taker for answers.
-    const TAKING: Duration = Duration::from_secs(10);
+    pub(super) const TAKING: Duration = Duration::from_secs(10);
 
     /// $XDG_RUNTIME_DIR/tapust, where each process has its socket.
     pub(super) fn dir() -> Result<PathBuf, String> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
         Ok(Path::new(&runtime).join("tapust"))
+    }
+
+    /// The sockets in `dir`.
+    pub(super) fn sockets_in(dir: &Path) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let mut sockets: Vec<PathBuf> =
+            entries.map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext == "sock")).collect();
+        sockets.sort();
+        sockets
     }
 
     /// Listens at $XDG_RUNTIME_DIR/tapust/PID.sock.
@@ -618,41 +596,54 @@ mod sys {
         Ok(stream)
     }
 
-    /// Answers `list` with the panes of `host`.
-    pub(super) fn list(mut stream: &UnixStream, host: &dyn Host) {
-        let mut out = b"ok\n".to_vec();
-        for pane in host.panes() {
-            out.extend(pane.line());
-        }
-        let _ = stream.write_all(&out);
+    /// Sends the line `header` with a copy of `master`.
+    pub(super) fn send_master(stream: &UnixStream, header: &str, master: Master) -> std::io::Result<()> {
+        send_with_fd(stream, format!("{header}\n").as_bytes(), master.as_fd())
     }
 
-    /// Answers `give PID`: the pane's PTY master and state, then `ok` once
-    /// the client took them. The pane goes once the client started it.
-    pub(super) fn give(stream: &UnixStream, host: &dyn Host, pid: u32) {
-        let Handoff { master, cols, rows, pending, replay } = match host.give(pid) {
-            Ok(handoff) => handoff,
-            Err(err) => return answer(stream, Err(err)),
+    /// The PTY master sent with the header, whose fields say nothing more.
+    pub(super) fn master_from(sent: Option<Master>, _: std::str::Split<'_, char>) -> Option<Master> {
+        sent
+    }
+
+    /// Reads what came first, with the fd sent with it.
+    pub(super) fn recv_first(stream: &UnixStream) -> std::io::Result<(Vec<u8>, Option<OwnedFd>)> {
+        let mut buf = vec![0u8; 1 << 16];
+        // u64s for the alignment of the control message's header.
+        let mut control = [0u64; 4];
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        // SAFETY: a message of zeros is empty; its buffers are set below.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = size_of_val(&control) as _;
+        let n = loop {
+            // SAFETY: the message points at live buffers of the sizes it gives.
+            let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            if n >= 0 {
+                break n as usize;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         };
-        let header = format!("ok {cols} {rows} {} {}\n", pending.len(), replay.len());
-        let sent = send_with_fd(stream, header.as_bytes(), master.as_fd()).and_then(|()| {
-            let mut writer = stream;
-            writer.write_all(&pending)?;
-            writer.write_all(&replay)
-        });
-        // The client has a copy of its own.
-        drop(master);
-        let _ = stream.set_read_timeout(Some(TAKING));
-        let heard = |expected: &[u8]| {
-            let mut line = Vec::new();
-            BufReader::new(stream).read_until(b'\n', &mut line).is_ok() && line == expected
-        };
-        let taken = sent.is_ok() && heard(b"taken\n");
-        // A client that goes before it tells that the pane runs there, as one
-        // that failed on the way, leaves it here, where the PTY stayed open.
-        let mut writer = stream;
-        let started = taken && writer.write_all(b"ok\n").is_ok() && heard(b"started\n");
-        host.settle(pid, started);
+        buf.truncate(n);
+        let mut fd = None;
+        // SAFETY: the headers the kernel wrote in the control buffer, and
+        // the fds they carry, which this process now owns.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let raw = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>());
+                    fd = Some(OwnedFd::from_raw_fd(raw));
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        Ok((buf, fd))
     }
 
     /// Sends `bytes` with a copy of `fd`.
@@ -694,99 +685,407 @@ mod sys {
 
 #[cfg(windows)]
 mod sys {
-    use std::fs::File;
+    use std::io::{self, Read, Write};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::Foundation::{
+        DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
+        ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+        GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_TYPE_PIPE, FlushFileBuffers, GetFileType,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, GetProcessId, INFINITE, OpenProcess, PROCESS_DUP_HANDLE, WaitForSingleObject,
     };
 
-    use super::{MainThread, PATH, serve};
+    use super::{Host, PATH, serve};
+    use crate::pty::Master;
 
-    pub type Stream = File;
+    /// How long a client may take to send its request.
+    const REQUEST: Duration = Duration::from_secs(1);
+    /// How long a pane given waits for its taker, and the taker for answers.
+    pub(super) const TAKING: Duration = Duration::from_secs(10);
 
-    /// Listens at \\.\pipe\tapust-PID on a thread of its own, which has
-    /// each request answered on the main thread.
-    pub fn listen(host: MainThread) -> Result<(), String> {
-        let name = format!(r"\\.\pipe\tapust-{}", std::process::id());
-        let fail = |err: std::io::Error| format!("cannot listen at {name}: {err}");
-        let wide: Vec<u16> = std::ffi::OsStr::new(&name).encode_wide().chain([0]).collect();
-        let first = instance(&wide).map_err(fail)?;
-        let accept = move || {
-            let mut next = Some(first);
-            // Each client gets an instance of the pipe; the next one is made
-            // once it is answered.
-            while let Some(pipe) = next.take().or_else(|| instance(&wide).ok()) {
-                if connected(&pipe) {
-                    serve(&pipe, &host);
+    /// One end of a pipe, whose reads and writes give up after their
+    /// timeouts as a socket's do: they are overlapped, and cancelled then.
+    pub struct Stream {
+        pipe: OwnedHandle,
+        /// In milliseconds, INFINITE for none.
+        read_timeout: AtomicU32,
+        write_timeout: AtomicU32,
+    }
+
+    impl Stream {
+        fn new(pipe: OwnedHandle) -> Stream {
+            Stream { pipe, read_timeout: AtomicU32::new(INFINITE), write_timeout: AtomicU32::new(INFINITE) }
+        }
+
+        pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            self.read_timeout.store(millis(timeout), Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn set_write_timeout(&self, timeout: Option<Duration>) {
+            self.write_timeout.store(millis(timeout), Ordering::Relaxed);
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.pipe.as_raw_handle() as HANDLE
+        }
+
+        /// Reads into or writes from the `len` bytes at `buf`, giving up after
+        /// `timeout` milliseconds.
+        fn transfer(&self, write: bool, buf: *mut u8, len: usize, timeout: u32) -> io::Result<usize> {
+            let len = u32::try_from(len).unwrap_or(u32::MAX);
+            let event = event()?;
+            // SAFETY: plain data, which zeroes make an operation to start.
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            overlapped.hEvent = event.as_raw_handle() as HANDLE;
+            // SAFETY: a buffer of `len` bytes and an OVERLAPPED, which outlive
+            // the operation: GetOverlappedResult below waits for its end.
+            let started = unsafe {
+                if write {
+                    WriteFile(self.raw(), buf, len, std::ptr::null_mut(), &mut overlapped)
+                } else {
+                    ReadFile(self.raw(), buf, len, std::ptr::null_mut(), &mut overlapped)
+                }
+            };
+            if started == 0 {
+                // SAFETY: reads the calling thread's last error.
+                let err = unsafe { GetLastError() };
+                if err != ERROR_IO_PENDING {
+                    return Err(io::Error::from_raw_os_error(err as i32));
+                }
+                // SAFETY: the operation's event, and the operation to cancel.
+                if unsafe { WaitForSingleObject(overlapped.hEvent, timeout) } != WAIT_OBJECT_0 {
+                    unsafe { CancelIoEx(self.raw(), &overlapped) };
                 }
             }
-        };
-        std::thread::Builder::new().name("control".into()).spawn(accept).map_err(fail)?;
-        let _ = PATH.set(PathBuf::from(name));
+            let mut n = 0u32;
+            // SAFETY: the operation started above, waited for to its end.
+            if unsafe { GetOverlappedResult(self.raw(), &overlapped, &mut n, 1) } == 0 {
+                // SAFETY: reads the calling thread's last error.
+                return Err(match unsafe { GetLastError() } {
+                    ERROR_OPERATION_ABORTED => io::ErrorKind::TimedOut.into(),
+                    err => io::Error::from_raw_os_error(err as i32),
+                });
+            }
+            Ok(n as usize)
+        }
+    }
+
+    fn millis(timeout: Option<Duration>) -> u32 {
+        timeout.map_or(INFINITE, |timeout| u32::try_from(timeout.as_millis()).unwrap_or(INFINITE - 1))
+    }
+
+    /// A manual-reset event to wait for an operation with.
+    fn event() -> io::Result<OwnedHandle> {
+        // SAFETY: no name and the default security.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a new handle that nothing else owns.
+        Ok(unsafe { OwnedHandle::from_raw_handle(event as RawHandle) })
+    }
+
+    impl Read for &Stream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.transfer(false, buf.as_mut_ptr(), buf.len(), self.read_timeout.load(Ordering::Relaxed)) {
+                // The other end went: the end of what it sent.
+                Err(err) if err.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
+                read => read,
+            }
+        }
+    }
+
+    impl Write for &Stream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.transfer(true, buf.as_ptr().cast_mut(), buf.len(), self.write_timeout.load(Ordering::Relaxed))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for Stream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            (&*self).read(buf)
+        }
+    }
+
+    impl Write for Stream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            (&*self).write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// \\.\pipe\tapust, under which each process has its pipe; in a test,
+    /// those that the test names, for the processes it starts.
+    pub(super) fn dir() -> Result<PathBuf, String> {
+        #[cfg(test)]
+        if let Some(dir) = std::env::var_os(super::TEST_PIPES) {
+            return Ok(PathBuf::from(dir));
+        }
+        Ok(PathBuf::from(r"\\.\pipe\tapust"))
+    }
+
+    /// The pipes under `dir`.
+    pub(super) fn sockets_in(dir: &Path) -> Vec<PathBuf> {
+        let root = Path::new(r"\\.\pipe\");
+        let entries = std::fs::read_dir(root).into_iter().flatten().flatten();
+        let mut pipes: Vec<PathBuf> =
+            entries.map(|entry| root.join(entry.file_name())).filter(|pipe| pipe.parent() == Some(dir)).collect();
+        pipes.sort();
+        pipes
+    }
+
+    /// Listens at \\.\pipe\tapust\PID.
+    pub fn listen(host: impl Host + Send + Sync + 'static) -> Result<(), String> {
+        let path = dir()?.join(std::process::id().to_string());
+        let fail = |err: io::Error| format!("cannot listen at {}: {err}", path.display());
+        bind(&path, host).map_err(fail)?;
+        let _ = PATH.set(path);
         Ok(())
     }
 
-    /// The pipe goes with the process.
-    pub fn remove() {}
+    /// Answers the clients of a pipe at `path` with `host`, each on a thread
+    /// of its own: a pane given waits for its taker without keeping the
+    /// others waiting.
+    pub(super) fn bind(path: &Path, host: impl Host + Send + Sync + 'static) -> io::Result<()> {
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // The first instance fails if another process has the name.
+        let first = instance(&name, FILE_FLAG_FIRST_PIPE_INSTANCE)?;
+        let host = Arc::new(host);
+        let accept = move || {
+            let mut next = Some(first);
+            // Each client gets an instance of the pipe; the next one is made
+            // as soon as one has its client.
+            while let Some(pipe) = next.take().or_else(|| instance(&name, 0).ok()) {
+                if !connected(&pipe) {
+                    continue;
+                }
+                let stream = Stream::new(pipe);
+                // A client that does not send its request within a second is dropped.
+                let _ = stream.set_read_timeout(Some(REQUEST));
+                stream.set_write_timeout(Some(TAKING));
+                let host = host.clone();
+                let client = std::thread::Builder::new().name("control-client".into());
+                let _ = client.spawn(move || {
+                    serve(&stream, &*host);
+                    // The client reads the answer to its end before the pipe goes.
+                    // SAFETY: the pipe's own handle.
+                    unsafe { FlushFileBuffers(stream.raw()) };
+                });
+            }
+        };
+        std::thread::Builder::new().name("control".into()).spawn(accept)?;
+        Ok(())
+    }
 
-    fn instance(name: &[u16]) -> std::io::Result<File> {
+    fn instance(name: &[u16], first: u32) -> io::Result<OwnedHandle> {
         // SAFETY: a NUL-terminated name and no security attributes (the
         // default: only this user and the system can write to the pipe).
         let handle = unsafe {
             CreateNamedPipeW(
                 name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | first,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
-                4096,
-                4096,
+                1 << 16,
+                1 << 16,
                 0,
                 std::ptr::null(),
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error());
+            return Err(io::Error::last_os_error());
         }
-        // SAFETY: a new handle, which the File owns.
-        Ok(unsafe { File::from_raw_handle(handle) })
+        // SAFETY: a new handle that nothing else owns.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) })
     }
 
     /// Waits for a client of `pipe`.
-    fn connected(pipe: &File) -> bool {
-        // SAFETY: the pipe's own handle, waited on without overlapped I/O.
-        let ok = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), std::ptr::null_mut()) } != 0;
-        // A client that came between the pipe's making and the wait.
-        ok || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED
+    fn connected(pipe: &OwnedHandle) -> bool {
+        let Ok(event) = event() else { return false };
+        let handle = pipe.as_raw_handle() as HANDLE;
+        // SAFETY: plain data, which zeroes make an operation to start.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = event.as_raw_handle() as HANDLE;
+        // SAFETY: the pipe's own handle, and an OVERLAPPED that outlives the
+        // wait below.
+        if unsafe { ConnectNamedPipe(handle, &mut overlapped) } != 0 {
+            return true;
+        }
+        // SAFETY: reads the calling thread's last error.
+        match unsafe { GetLastError() } {
+            // A client that came between the pipe's making and the wait.
+            ERROR_PIPE_CONNECTED => true,
+            ERROR_IO_PENDING => {
+                let mut n = 0u32;
+                // SAFETY: the connection started above, waited for to its end.
+                unsafe { GetOverlappedResult(handle, &overlapped, &mut n, 1) != 0 }
+            }
+            _ => false,
+        }
     }
+
+    /// The pipe goes with the process.
+    pub fn remove() {}
 
     /// Opens the pipe, which is briefly missing or busy while tapust answers
     /// another client.
-    pub(super) fn connect(pipe: &Path) -> std::io::Result<File> {
-        const ERROR_FILE_NOT_FOUND: i32 = 2;
-        const ERROR_PIPE_BUSY: i32 = 231;
+    pub(super) fn connect(pipe: &Path) -> io::Result<Stream> {
+        let name: Vec<u16> = pipe.as_os_str().encode_wide().chain([0]).collect();
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
-            match std::fs::OpenOptions::new().read(true).write(true).open(pipe) {
-                Err(err)
-                    if Instant::now() < deadline
-                        && matches!(err.raw_os_error(), Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)) =>
-                {
-                    std::thread::sleep(Duration::from_millis(20));
+            // SAFETY: a NUL-terminated name; the holder may tell who this
+            // process is, but not act as it.
+            let handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                // SAFETY: a new handle that nothing else owns.
+                let stream = Stream::new(unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) });
+                stream.set_read_timeout(Some(TAKING))?;
+                return Ok(stream);
+            }
+            let err = io::Error::last_os_error();
+            let again = matches!(err.raw_os_error().map(|code| code as u32), Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY));
+            if !again || Instant::now() >= deadline {
+                return Err(err);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Sends the line `header` with the values of the copies of `master`'s
+    /// handles that this process makes in the client, which owns them then.
+    pub(super) fn send_master(stream: &Stream, header: &str, master: Master) -> io::Result<()> {
+        let mut client = 0u32;
+        // SAFETY: the pipe's own handle, and an out pointer.
+        if unsafe { GetNamedPipeClientProcessId(stream.raw(), &mut client) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a process id, opened only to copy handles into.
+        let process = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, client) };
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a new handle that nothing else owns.
+        let process = unsafe { OwnedHandle::from_raw_handle(process as RawHandle) };
+        let mut copies = Vec::new();
+        for handle in master.handles() {
+            match copy_into(&process, handle) {
+                Ok(copy) => copies.push(copy),
+                Err(err) => {
+                    close_in(&process, &copies);
+                    return Err(err);
                 }
-                opened => return opened,
             }
         }
+        let values: Vec<String> = copies.iter().map(|&copy| (copy as usize).to_string()).collect();
+        let mut writer = stream;
+        let sent = writer.write_all(format!("{header} {}\n", values.join(" ")).as_bytes());
+        if sent.is_err() {
+            close_in(&process, &copies);
+        }
+        sent
+    }
+
+    /// A copy of `handle` in `process`: its value there.
+    fn copy_into(process: &OwnedHandle, handle: &OwnedHandle) -> io::Result<HANDLE> {
+        let mut copy: HANDLE = std::ptr::null_mut();
+        // SAFETY: a handle of this process, the process to copy it into, and
+        // an out pointer.
+        let copied = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                handle.as_raw_handle() as HANDLE,
+                process.as_raw_handle() as HANDLE,
+                &mut copy,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if copied == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(copy)
+    }
+
+    /// Closes the copies made in `process` for a client that did not get them.
+    fn close_in(process: &OwnedHandle, copies: &[HANDLE]) {
+        for &copy in copies {
+            // SAFETY: a handle this process made in the client, closed there.
+            unsafe {
+                DuplicateHandle(
+                    process.as_raw_handle() as HANDLE,
+                    copy,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    DUPLICATE_CLOSE_SOURCE,
+                )
+            };
+        }
+    }
+
+    /// Nothing comes before the header, which carries the handles.
+    pub(super) fn recv_first(_: &Stream) -> io::Result<(Vec<u8>, Option<Master>)> {
+        Ok((Vec::new(), None))
+    }
+
+    /// The handles whose values end the header, which the holder copied into
+    /// this process. They are taken as this process's own only if the pipes
+    /// are pipes and the processes processes.
+    pub(super) fn master_from(_: Option<Master>, mut fields: std::str::Split<'_, char>) -> Option<Master> {
+        let mut values = [0usize; 6];
+        for value in &mut values {
+            *value = fields.next()?.parse().ok()?;
+        }
+        let handles = values.map(|value| value as HANDLE);
+        let [input, output, signal, _, conhost, process] = handles;
+        // SAFETY: queries, which fail on what is not such a handle.
+        let pipes = [input, output, signal].iter().all(|&pipe| unsafe { GetFileType(pipe) } == FILE_TYPE_PIPE);
+        let processes = [conhost, process].iter().all(|&process| unsafe { GetProcessId(process) } != 0);
+        if !pipes || !processes || fields.next().is_some() {
+            return None;
+        }
+        // SAFETY: the copies the holder made for this process, owned from here.
+        Some(Master::from_handles(handles.map(|handle| unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) })))
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Instant;
@@ -797,11 +1096,23 @@ pub(crate) mod tests {
     use crate::pty::{PaneIo, Pty, Shared};
 
     /// A directory of its own for each test's socket.
+    #[cfg(unix)]
     fn test_dir(name: &str) -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-control").join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Where each test's pipes go, which no other test run has.
+    #[cfg(windows)]
+    fn test_dir(name: &str) -> PathBuf {
+        PathBuf::from(format!(r"\\.\pipe\tapust-test-{}\control\{name}", std::process::id()))
+    }
+
+    /// An absolute path to name in a request.
+    fn absolute(path: &str) -> PathBuf {
+        if cfg!(windows) { PathBuf::from(format!("C:{}", path.replace('/', "\\"))) } else { PathBuf::from(path) }
     }
 
     /// The layouts asked for, and the results to answer the next ones with.
@@ -843,16 +1154,19 @@ pub(crate) mod tests {
         host.0.lock().results = vec![Ok(()), Err("disk full\nreally".to_owned())];
         sys::bind(&socket, host.clone()).unwrap();
         let ask = |file: &Path| request(sys::connect(&socket).unwrap(), file).map_err(|err| err.unwrap());
-        let file = Path::new("/home/me/100% sure\nlayout");
-        assert_eq!(ask(file), Ok(()));
-        assert_eq!(ask(Path::new("/x")), Err("disk full really".to_owned()));
-        assert_eq!(host.0.lock().paths, [file.to_owned(), PathBuf::from("/x")]);
+        let file = absolute("/home/me/100% sure\nlayout");
+        assert_eq!(ask(&file), Ok(()));
+        assert_eq!(ask(&absolute("/x")), Err("disk full really".to_owned()));
+        assert_eq!(host.0.lock().paths, [file, absolute("/x")]);
         assert!(sys::connect(&dir.join("none.sock")).is_err());
     }
 
     #[test]
     fn requests_are_read() {
-        assert_eq!(parse_request(b"save-layout /a%25b\n"), Some(Request::SaveLayout(PathBuf::from("/a%b"))));
+        let mut line = b"save-layout ".to_vec();
+        layout::encode(layout::path_bytes(&absolute("/a%b")).unwrap(), &mut line);
+        line.push(b'\n');
+        assert_eq!(parse_request(&line), Some(Request::SaveLayout(absolute("/a%b"))));
         assert_eq!(parse_request(b"save-layout a\n"), None);
         assert_eq!(parse_request(b"save-layout /a"), None);
         assert_eq!(parse_request(b"load-layout /a\n"), None);
@@ -921,14 +1235,38 @@ pub(crate) mod tests {
         }
 
         fn give(&self, _: u32) -> Result<Handoff, String> {
-            let master = std::fs::File::open("/dev/null").map_err(|err| err.to_string())?.into();
-            Ok(Handoff { master, cols: 80, rows: 24, pending: Vec::new(), replay: Vec::new() })
+            Ok(Handoff { master: no_pane(), cols: 80, rows: 24, pending: Vec::new(), replay: Vec::new() })
         }
 
         fn settle(&self, _: u32, taken: bool) {
             let _ = self.settled.send(taken);
             let _ = self.go_on.lock().recv();
         }
+    }
+
+    /// What a holder sends for a pane, of no pane.
+    #[cfg(unix)]
+    fn no_pane() -> crate::pty::Master {
+        std::fs::File::open("/dev/null").unwrap().into()
+    }
+
+    /// What a holder sends for a pane, of no pane: pipes for the pipes and
+    /// this process for the processes.
+    #[cfg(windows)]
+    fn no_pane() -> crate::pty::Master {
+        use std::os::windows::io::OwnedHandle;
+        let (reader, writer) = std::io::pipe().unwrap();
+        let (signal, reference) = std::io::pipe().unwrap();
+        let process = || {
+            use std::os::windows::io::FromRawHandle;
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+            // SAFETY: this process's id, opened to be queried.
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
+            assert!(!handle.is_null(), "this process opened");
+            // SAFETY: a new handle that nothing else owns.
+            unsafe { OwnedHandle::from_raw_handle(handle as _) }
+        };
+        crate::pty::Master::from_handles([reader.into(), writer.into(), signal.into(), reference.into(), process(), process()])
     }
 
     /// A move asked for: the request, the pid, and what ends it.
@@ -1074,17 +1412,31 @@ pub(crate) mod tests {
         go_on.send(()).unwrap();
     }
 
+    /// A pane of a shell that says `ready`, then answers each line it reads
+    /// with `got LINE PID`, its own pid.
+    pub(crate) fn echoing_pane(cols: u16, rows: u16) -> PaneIo<term::Terminal> {
+        #[cfg(unix)]
+        let pty = {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "echo ready; while read x; do echo \"got $x $$\"; done"]);
+            Pty::spawn_command(command, cols, rows, (8, 16), Path::new("/")).unwrap()
+        };
+        #[cfg(windows)]
+        let pty = {
+            let line = "powershell.exe -NoLogo -NoProfile -Command \"'ready'; while ($true) { $x = Read-Host; 'got ' + $x + ' ' + $PID }\"";
+            Pty::spawn_line(line, cols, rows, Path::new(r"C:\")).unwrap()
+        };
+        PaneIo::start(pty, term::Terminal::new(cols, rows, 100), || {}).unwrap()
+    }
+
     /// A client that heard `ok` and goes before it tells that the pane runs
     /// there, as one that failed to start it, leaves the pane going on with
     /// its holder and its program running.
     #[test]
-    #[cfg_attr(not(feature = "external-tests"), ignore = "runs /bin/sh")]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs a shell")]
     fn a_pane_not_started_goes_on_with_its_holder() {
         let socket = test_dir("unstarted").join("s.sock");
-        let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", "echo ready; while read x; do echo \"got $x $$\"; done"]);
-        let pty = Pty::spawn_command(command, 40, 10, (8, 16), Path::new("/")).unwrap();
-        let io = PaneIo::start(pty, term::Terminal::new(40, 10, 100), || {}).unwrap();
+        let io = echoing_pane(40, 10);
         let (pid, held) = (io.pty.pid(), io.shared.clone());
         wait_for_text(&held, "ready");
         let host = OnePane(Arc::new(Mutex::new(Some(io))));
@@ -1118,13 +1470,10 @@ pub(crate) mod tests {
     /// take it leaves it going on with its holder, and one that takes it
     /// goes on with the same program, from the screen it had.
     #[test]
-    #[cfg_attr(not(feature = "external-tests"), ignore = "runs /bin/sh")]
+    #[cfg_attr(not(feature = "external-tests"), ignore = "runs a shell")]
     fn a_pane_is_listed_and_handed_over() {
         let socket = test_dir("handoff").join("s.sock");
-        let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", "echo ready; while read x; do echo \"got $x $$\"; done"]);
-        let pty = Pty::spawn_command(command, 40, 10, (8, 16), Path::new("/")).unwrap();
-        let io = PaneIo::start(pty, term::Terminal::new(40, 10, 100), || {}).unwrap();
+        let io = echoing_pane(40, 10);
         let pid = io.pty.pid();
         wait_for_text(&io.shared, "ready");
         let held = io.shared.clone();

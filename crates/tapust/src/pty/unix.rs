@@ -341,6 +341,10 @@ impl<T: Feed> PaneIo<T> {
 }
 
 /// What the next holder of a pane needs to go on with it.
+/// What a pane is handed over with: a copy of its PTY's master.
+pub type Master = OwnedFd;
+
+/// A pane to hand over to another process.
 pub struct Handoff {
     /// A copy of the PTY's master.
     pub master: OwnedFd,

@@ -32,9 +32,7 @@ use windows as sys;
 #[cfg(any(windows, test))]
 mod winargs;
 
-pub use sys::Pty;
-#[cfg(unix)]
-pub use sys::Handoff;
+pub use sys::{Handoff, Master, Pty};
 
 const READ_BUFFER: usize = 1 << 20;
 

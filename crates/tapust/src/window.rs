@@ -58,7 +58,6 @@ type TermSize = (u16, u16, (u32, u32));
 /// handle's HANDLE_EXTRA_SIZE).
 const DIVIDER_GRAB: i32 = 6;
 
-#[cfg(unix)]
 mod tmux;
 
 pub struct Pane {
@@ -93,13 +92,10 @@ pub struct State {
     tick: Option<Source>,
     /// The programs of the panes tmux runs in, by their pid, until the
     /// relay takes them.
-    #[cfg(unix)]
     away: HashMap<u32, tmux::Away>,
     /// The programs that went on in tmux from here, by their pid.
-    #[cfg(unix)]
     moved: tmux::Moves,
     /// The new tabs' panes that programs taken back start in.
-    #[cfg(unix)]
     coming: HashMap<PaneId, tmux::Coming>,
 }
 
@@ -535,11 +531,8 @@ impl Window {
                 shown: None,
                 window_title_override: None,
                 tick: None,
-                #[cfg(unix)]
                 away: HashMap::new(),
-                #[cfg(unix)]
                 moved: HashMap::new(),
-                #[cfg(unix)]
                 coming: HashMap::new(),
             }),
             os: RefCell::new(None),
@@ -1161,7 +1154,6 @@ impl Window {
     /// Starts the pane's program in a `cols` x `rows` terminal of `cell`
     /// pixel cells, once its profile is chosen.
     fn spawn(&self, st: &mut State, pane: PaneId, cols: u16, rows: u16, cell: (u32, u32)) {
-        #[cfg(unix)]
         if let Some(coming) = st.coming.remove(&pane) {
             self.start_coming(st, pane, coming, (cols, rows, cell));
             return;
@@ -1211,7 +1203,6 @@ impl Window {
 
     /// The panes whose programs run, as `list` gives them, with the
     /// programs waiting aside for tmux.
-    #[cfg(unix)]
     pub fn handoff_panes(&self) -> Vec<crate::control::PaneInfo> {
         let st = self.state.borrow();
         let running = st.panes.values().filter_map(|p| Some((p, p.io.as_ref()?))).filter(|(_, io)| io.shared.exited.get().is_none());
@@ -1231,7 +1222,6 @@ impl Window {
 
     /// Stops the pane running `pid` for another process, with what that
     /// needs to go on with it; None if no pane of this window runs it.
-    #[cfg(unix)]
     pub fn give_pane(&self, pid: u32) -> Option<Result<crate::pty::Handoff, String>> {
         let mut st = self.state.borrow_mut();
         if let Some(given) = tmux::give(&mut st, pid) {
@@ -1247,7 +1237,6 @@ impl Window {
     /// Ends the handoff of the pane running `pid`: taken, the pane closes
     /// without hanging up its program; else it goes on. False if no pane of
     /// this window runs it.
-    #[cfg(unix)]
     pub fn settle_pane(self: &Rc<Self>, pid: u32, taken: bool) -> bool {
         if self.settle_away(pid, taken) {
             return true;
@@ -1363,7 +1352,6 @@ impl Window {
             self.queue_reconcile();
         }
         if let Some(exit) = exit {
-            #[cfg(unix)]
             if self.tmux_ended(pane) {
                 return;
             }
@@ -1499,7 +1487,6 @@ impl Window {
                     let surface = Surface::new(pane, self.app.config(), points, scale, handler);
                     let (program, profile, choosing) = self.start_of(parent, is_restored, split);
                     // A program taken back from tmux starts there instead.
-                    #[cfg(unix)]
                     let choosing = choosing && !self.state.borrow().coming.contains_key(&pane);
                     let pane_state = Pane {
                         surface,
@@ -1521,7 +1508,6 @@ impl Window {
                 Effect::Destroy { pane } => {
                     self.app.forget_owner(pane);
                     self.state.borrow_mut().panes.remove(&pane);
-                    #[cfg(unix)]
                     self.pane_left(pane);
                     if self.grab.get() == Some(pane) {
                         self.grab.set(None);
