@@ -207,6 +207,15 @@ impl Terminal {
         Terminal { parser: parser::Parser::new(), term: self.term.snapshot(), told: self.told.clone() }
     }
 
+    /// The escape sequences that rebuild this terminal in a new one of the
+    /// same size: its scrollback and both screens, the cursor, the pen, the
+    /// saved cursors, the modes, the colors a program changed, the title
+    /// and the working directory. A pane that moves into another terminal
+    /// starts there from them.
+    pub fn replay(&self) -> Vec<u8> {
+        self.term.replay()
+    }
+
     /// Parses PTY output and applies it. Escape and UTF-8 sequences may be
     /// split across calls.
     pub fn feed(&mut self, bytes: &[u8]) {

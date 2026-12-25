@@ -103,9 +103,7 @@ impl App {
             }
         });
         // Listening before the first pane starts, which gets the socket.
-        let weak = Rc::downgrade(&app);
-        let save = move |path: &Path| weak.upgrade().ok_or("tapust is ending")?.layout().write(path);
-        if let Err(err) = control::listen(save) {
+        if let Err(err) = control::listen(Control(Rc::downgrade(&app))) {
             eprintln!("tapust: {err}");
         }
         match layout {
@@ -534,6 +532,72 @@ pub fn profiles_found() {
     }
 }
 
+/// tapust's answers to the requests of its control socket.
+struct Control(Weak<App>);
+
+impl control::Host for Control {
+    fn save_layout(&self, path: &Path) -> Result<(), String> {
+        self.0.upgrade().ok_or("tapust is ending")?.layout().write(path)
+    }
+
+    fn panes(&self) -> Vec<control::PaneInfo> {
+        let windows = self.0.upgrade().map(|app| app.windows()).unwrap_or_default();
+        windows.iter().flat_map(|window| window.handoff_panes()).collect()
+    }
+
+    fn give(&self, pid: u32) -> Result<crate::pty::Handoff, String> {
+        let windows = self.0.upgrade().ok_or("tapust is ending")?.windows();
+        windows.iter().find_map(|window| window.give_pane(pid)).unwrap_or_else(|| Err(format!("no pane runs {pid}")))
+    }
+
+    fn settle(&self, pid: u32, taken: bool) {
+        let windows = self.0.upgrade().map(|app| app.windows()).unwrap_or_default();
+        let _ = windows.iter().any(|window| window.settle_pane(pid, taken));
+    }
+
+    fn tmux(&self, pid: u32) -> Result<control::Moving, String> {
+        let windows = self.0.upgrade().ok_or("tapust is ending")?.windows();
+        windows.iter().find_map(|window| window.tmux_pane(pid)).unwrap_or_else(|| Err(format!("no pane runs {pid}")))
+    }
+
+    /// The window whose pane shows tmux for the program takes it back into
+    /// that pane; else it comes into a new tab of the focused window, or
+    /// else of the first.
+    fn back(&self, pid: u32) -> Result<control::Moving, String> {
+        let windows = self.0.upgrade().ok_or("tapust is ending")?.windows();
+        if windows.iter().any(|window| window.runs(pid)) {
+            return Err(format!("{pid} runs in a pane of tapust already"));
+        }
+        if let Some(moving) = windows.iter().find_map(|window| window.back_pane(pid)) {
+            return moving;
+        }
+        let window = windows.iter().find(|window| window.has_focus()).or_else(|| windows.first());
+        window.ok_or("tapust has no window")?.back_here(pid)
+    }
+}
+
+/// Runs `f` on the main thread with the window of `pane`, if it still has
+/// one.
+pub fn with_window_of(pane: PaneId, f: impl FnOnce(&Rc<Window>) + Send + 'static) {
+    mainloop::call(move || {
+        let app = APP.with(|a| a.borrow().clone());
+        if let Some(window) = app.and_then(|app| app.owner(pane)) {
+            f(&window);
+        }
+    });
+}
+
+/// Runs `f` on the main thread with the window that waits for the program
+/// `pid` to come back, if one does.
+pub fn with_window_awaiting(pid: u32, f: impl FnOnce(&Rc<Window>) + Send + 'static) {
+    mainloop::call(move || {
+        let app = APP.with(|a| a.borrow().clone());
+        if let Some(window) = app.and_then(|app| app.windows().into_iter().find(|window| window.awaits_back(pid))) {
+            f(&window);
+        }
+    });
+}
+
 /// Runs on the main thread when a pane's I/O thread has news.
 pub fn wake(pane: PaneId) {
     let app = APP.with(|a| a.borrow().clone());
@@ -631,7 +695,7 @@ impl Driver {
     }
 
     /// tapust, once the loop has built it.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub fn app(&self) -> Option<Rc<App>> {
         self.app.clone()
     }

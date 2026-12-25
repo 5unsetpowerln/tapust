@@ -15,6 +15,8 @@ use crate::{
     Selection,
 };
 
+mod replay;
+
 const WIDTH_SHIFT: u32 = 21;
 const WIDTH_MASK: u64 = 3 << WIDTH_SHIFT;
 const WIDE: u64 = (Width::Wide as u64) << WIDTH_SHIFT;

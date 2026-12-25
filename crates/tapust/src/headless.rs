@@ -1,29 +1,37 @@
-//! Tests that need a display run in a headless sway: the test starts one
-//! and runs a test of its own binary in it, as winit's event loop can be
-//! made once per process. `TAPUST_TEST_SWAY` names the sway to run
-//! (`sway` by default). The test in the sway starts tapust as `main` does
-//! and runs winit's loop while it waits.
+//! Tests that need a display run a test of their own binary in a process
+//! of its own, as winit's event loop can be made once per process: on
+//! Linux in a headless sway that the test starts, which
+//! `TAPUST_TEST_SWAY` names (`sway` by default); on Windows on the desktop
+//! the tests run on. The test there starts tapust as `main` does and runs
+//! winit's loop while it waits.
 
 use std::path::PathBuf;
-use std::process::{Child, Command};
+#[cfg(target_os = "linux")]
+use std::process::Child;
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use winit::event_loop::EventLoop;
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
+#[cfg(target_os = "linux")]
 use winit::platform::wayland::EventLoopBuilderExtWayland;
+#[cfg(windows)]
+use winit::platform::windows::EventLoopBuilderExtWindows;
 
 use crate::app::{App, Driver};
 use crate::layout::Layout;
 use crate::mainloop::{self, Call};
 
-/// How long a test waits for what it expects.
-const WAIT: Duration = Duration::from_secs(5);
+/// How long a test waits for what it expects: on Windows, moves through
+/// WSL take their time.
+const WAIT: Duration = Duration::from_secs(if cfg!(windows) { 20 } else { 5 });
 /// How long winit's loop waits for events before the test looks again.
 const TICK: Duration = Duration::from_millis(10);
 
 /// Runs the ignored test `name` of this binary in a new headless sway.
+#[cfg(target_os = "linux")]
 pub fn run(name: &str) {
     let exe = std::env::current_exe().expect("the test binary");
     // target/<profile>/deps/<binary>: the files go under target/tmp.
@@ -70,12 +78,50 @@ pub fn run(name: &str) {
         .env("XDG_CONFIG_HOME", dir.join("config"))
         // The profiles' uses are written in the test's directory, not the user's.
         .env("XDG_STATE_HOME", dir.join("state"))
+        // A tmux run without -S has its server in the test's directory, not
+        // the user's.
+        .env("TMUX_TMPDIR", dir)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
         .env_remove("DISPLAY")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .status()
         .expect("the test binary in sway");
     drop(sway);
     assert!(status.success(), "{name} failed in the headless sway ({status})");
+}
+
+/// Runs the ignored test `name` of this binary in a process of its own,
+/// with a configuration, tmux's server and control pipes of its own. Its
+/// windows need the desktop of a signed-in user: in a session without one,
+/// as over ssh, wgpu cannot set up their surfaces.
+#[cfg(windows)]
+pub fn run(name: &str) {
+    use std::os::windows::process::CommandExt;
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let run = format!("{}-{}", std::process::id(), RUNS.fetch_add(1, Ordering::Relaxed));
+    let dir = Dir(std::env::temp_dir().join(format!("tapust-test-{run}")));
+    let dir = &dir.0;
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir.join("config")).expect("the test's directory");
+    let tmux_tmpdir = format!("/tmp/tapust-test-{run}");
+    let exe = std::env::current_exe().expect("the test binary");
+    let status = Command::new(&exe)
+        .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        // A tmux run without -S has its server in the test's directory in
+        // WSL, which WSL passes on, not in the user's.
+        .env("TMUX_TMPDIR", &tmux_tmpdir)
+        .env("WSLENV", "TMUX_TMPDIR")
+        .env(crate::control::TEST_PIPES, format!(r"\\.\pipe\tapust-test-{run}"))
+        .env_remove(crate::control::ENV)
+        .status()
+        .expect("the test binary");
+    // What a test of tmux made there.
+    let mut remove = Command::new("wsl.exe");
+    remove.args(["-e", "rm", "-rf", "--", &tmux_tmpdir]).creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let _ = remove.output();
+    assert!(status.success(), "{name} failed ({status})");
 }
 
 /// Removes the directory it holds when dropped, also when the test fails.
@@ -88,8 +134,10 @@ impl Drop for Dir {
 }
 
 /// Stops the sway it holds when dropped, also when the test fails.
+#[cfg(target_os = "linux")]
 struct Sway(Child);
 
+#[cfg(target_os = "linux")]
 impl Drop for Sway {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -97,7 +145,7 @@ impl Drop for Sway {
     }
 }
 
-/// tapust in the headless sway: winit's loop and the application handler
+/// tapust in the test's display: winit's loop and the application handler
 /// that builds tapust in it, made as `main` makes them.
 pub struct Tapust {
     event_loop: EventLoop<Call>,
@@ -106,13 +154,19 @@ pub struct Tapust {
 
 impl Tapust {
     /// tapust with the windows of `layout`, else one window, whose panes
-    /// run `command`, a command line for /bin/sh, once its windows are open.
+    /// run `command`, a command line for /bin/sh (on Windows, a command line
+    /// as it is), once its windows are open.
     pub fn start(command: &str, layout: Option<Layout>) -> Tapust {
         let config_home = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("a configuration directory"));
         std::fs::create_dir_all(config_home.join("tapust")).expect("the configuration directory");
         // A JSON string is also a TOML basic string.
         let command = serde_json::to_string(command).expect("a JSON string");
-        let config = format!("[terminal]\ncommand = {command}\n");
+        let mut config = format!("[terminal]\ncommand = {command}\n");
+        // On Windows tapust finds shells as profiles, among which a new pane
+        // waits for a choice: there the command is the one profile.
+        if cfg!(windows) {
+            config.push_str(&format!("[profiles]\nlist = [{{ name = \"test\", command = {command} }}]\n"));
+        }
         std::fs::write(config_home.join("tapust/config.toml"), config).expect("the configuration");
         font::warm_up();
         // libtest runs the test on a thread of its own.
@@ -142,7 +196,7 @@ impl Tapust {
         assert!(matches!(status, PumpStatus::Continue), "winit's loop ended waiting for {what}");
     }
 
-    /// Runs winit's loop until `done`, failing after 5 s.
+    /// Runs winit's loop until `done`, failing after `WAIT`.
     pub fn wait_until(&mut self, what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + WAIT;
         while !done() {
@@ -151,6 +205,7 @@ impl Tapust {
     }
 
     /// Runs winit's loop until `count` has not changed for 300 ms.
+    #[cfg(target_os = "linux")]
     pub fn settle(&mut self, count: impl Fn() -> u32) {
         let (mut last, mut since) = (count(), Instant::now());
         self.wait_until("a quiet 300 ms", || {
