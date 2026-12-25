@@ -695,7 +695,7 @@ impl Driver {
     }
 
     /// tapust, once the loop has built it.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub fn app(&self) -> Option<Rc<App>> {
         self.app.clone()
     }

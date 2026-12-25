@@ -19,4 +19,6 @@ default distribution.
 
 The tests also run `/bin/sh`, `bash`, `fish`, `tmux` (3.6), `timeout`,
 `pkill` and `sway` (`TAPUST_TEST_SWAY` names another); on Windows,
-`cmd.exe`, `powershell.exe`, and WSL with `tmux` (3.5).
+`cmd.exe`, `powershell.exe`, and WSL with `tmux` (3.5). On Windows, the
+tests that open windows need the desktop of a signed-in user: in a session
+without one, as over ssh, their windows cannot be drawn.

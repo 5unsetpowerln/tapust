@@ -1127,7 +1127,7 @@ pub(crate) mod tests {
         /// The server of WSL's tmux at `socket`, which another started, and
         /// which ends when dropped.
         #[cfg(windows)]
-        fn at(socket: PathBuf) -> Tmux {
+        pub(crate) fn at(socket: PathBuf) -> Tmux {
             Tmux { socket, server: None }
         }
 

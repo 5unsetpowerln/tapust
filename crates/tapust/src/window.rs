@@ -3577,20 +3577,22 @@ mod tests {
         assert!(!held.pressed(b, false), "the focus lost lets it go");
     }
 
-    /// Tests of moving panes, which run tapust's windows in a headless sway.
-    #[cfg(target_os = "linux")]
+    /// Tests of moving panes, which run tapust's windows in a display: a
+    /// headless sway on Linux, the desktop of the signed-in user on Windows.
+    #[cfg(any(target_os = "linux", windows))]
     mod display {
         use super::*;
+        use crate::handoff::tests::Tmux;
         use crate::headless::{self, Tapust};
 
         #[test]
-        #[cfg_attr(not(feature = "external-tests"), ignore = "runs sway and /bin/sh")]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs a display and a shell")]
         fn a_pane_is_handed_over_to_another_process() {
             headless::run("window::tests::display::pane_handed_over_in_a_display");
         }
 
         #[test]
-        #[ignore = "run in a headless sway by a_pane_is_handed_over_to_another_process"]
+        #[ignore = "run in a display by a_pane_is_handed_over_to_another_process"]
         fn pane_handed_over_in_a_display() {
             use crate::control::client;
 
@@ -3658,26 +3660,20 @@ mod tests {
         /// tmux, from where tapust back takes it into a new tab. tmux that
         /// ends before it takes the program gives it back.
         #[test]
+        #[cfg_attr(not(feature = "external-tests"), ignore = "runs a display, tmux and a shell")]
         fn a_pane_moves_into_tmux() {
             headless::run("window::tests::display::pane_moved_into_tmux_in_a_display");
         }
 
         #[test]
-        #[ignore = "run in a headless sway by a_pane_moves_into_tmux"]
+        #[ignore = "run in a display by a_pane_moves_into_tmux"]
         fn pane_moved_into_tmux_in_a_display() {
-            use std::os::unix::fs::DirBuilderExt;
             use std::sync::atomic::Ordering;
 
-            use crate::handoff::tests::{END, RELAY, RELAY_BY_TEST, Tmux};
+            use crate::handoff::tests::{END, RELAY, RELAY_BY_TEST};
 
-            // The tmux run without -S finds this server, which reads no
-            // configuration and stays without sessions.
-            let tmpdir = PathBuf::from(std::env::var_os("TMUX_TMPDIR").expect("the tests' tmux directory"));
-            let base = tmpdir.join(format!("tmux-{}", unsafe { libc::getuid() }));
-            std::fs::DirBuilder::new().mode(0o700).create(&base).expect("tmux's directory");
-            let tmux = Tmux::server(base.join("default"));
-            let program = "printf 'line %s of the pane\\n' $(seq 30); while read x; do echo \"got $x $$\"; done";
-            let mut tapust = Tapust::start(program, None);
+            let tmux = tmux();
+            let mut tapust = Tapust::start(ECHOING, None);
             let win = first_window(&tapust);
             let first = tab_panes(&win)[0];
             let io_of = |pane: PaneId, f: &dyn Fn(&PaneIo<term::Terminal>) -> bool| {
@@ -3742,7 +3738,12 @@ mod tests {
             // while the program goes on in tmux.
             assert_eq!(ask(&mut tapust, false), Ok(()));
             tapust.wait_until("tmux in the pane", || shows(first, &format!("got home {pid}")) && !runs(first, pid));
+            #[cfg(target_os = "linux")]
             type_in(first, b"\x02d");
+            // The server tapust starts in WSL reads the user's configuration,
+            // whose prefix may be another key.
+            #[cfg(windows)]
+            assert!(tmux.run(&["detach-client"]), "tmux detached the pane");
             tapust.wait_until("the pane closed", || !win.state.borrow().panes.contains_key(&first));
             assert_eq!(running(pid), None);
             assert_eq!(records(), 0, "a record of the program after its pane closed");
@@ -3761,9 +3762,50 @@ mod tests {
             assert_eq!(records(), 0, "a record of the program in the new tab");
         }
 
-        /// What every pane runs in the headless sway: 30 lines of text, then
-        /// nothing while the test runs.
+        /// What every pane runs: 30 lines of text, then nothing while the
+        /// test runs but the echo of what is typed. On Windows, where only a
+        /// program that reads the console has what is typed echoed, it reads
+        /// lines.
+        #[cfg(target_os = "linux")]
         pub(super) const COMMAND: &str = "printf 'line %s of the pane\\n' $(seq 30); exec sleep 60";
+        #[cfg(windows)]
+        pub(super) const COMMAND: &str = ECHOING;
+
+        /// 30 lines of text, then `got LINE PID` for each line it reads, with
+        /// its own pid.
+        #[cfg(target_os = "linux")]
+        const ECHOING: &str = "printf 'line %s of the pane\\n' $(seq 30); while read x; do echo \"got $x $$\"; done";
+        #[cfg(windows)]
+        const ECHOING: &str = r#"powershell.exe -NoLogo -NoProfile -Command "1..30 | % { 'line ' + $_ + ' of the pane' }; while ($true) { $x = Read-Host; 'got ' + $x + ' ' + $PID }""#;
+
+        /// The server of tmux that a tmux run without -S finds: on Linux, one
+        /// of the test's own, which reads no configuration and stays without
+        /// sessions.
+        #[cfg(target_os = "linux")]
+        fn tmux() -> Tmux {
+            use std::os::unix::fs::DirBuilderExt;
+            let tmpdir = PathBuf::from(std::env::var_os("TMUX_TMPDIR").expect("the tests' tmux directory"));
+            let base = tmpdir.join(format!("tmux-{}", unsafe { libc::getuid() }));
+            std::fs::DirBuilder::new().mode(0o700).create(&base).expect("tmux's directory");
+            Tmux::server(base.join("default"))
+        }
+
+        /// The server of tmux in WSL that a tmux run without -S finds, which
+        /// tapust starts and which ends with its last session, as tapust has
+        /// it: one of the test's own would end there too.
+        #[cfg(windows)]
+        fn tmux() -> Tmux {
+            use std::os::windows::process::CommandExt;
+            let wsl = |args: &[&str]| {
+                let mut command = std::process::Command::new("wsl.exe");
+                command.arg("-e").args(args).creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+                command.output().expect("wsl.exe runs")
+            };
+            let tmpdir = std::env::var("TMUX_TMPDIR").expect("the tests' tmux directory");
+            let base = format!("{tmpdir}/tmux-{}", String::from_utf8_lossy(&wsl(&["id", "-u"]).stdout).trim());
+            assert!(wsl(&["mkdir", "-p", "-m", "700", &base]).status.success(), "tmux's directory");
+            Tmux::at(PathBuf::from(format!("{base}/default")))
+        }
 
         pub(super) fn first_window(tapust: &Tapust) -> Rc<Window> {
             tapust.app().windows()[0].clone()

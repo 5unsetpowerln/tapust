@@ -13,7 +13,7 @@ mod copy;
 mod edit;
 mod handoff;
 mod icon;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod headless;
 mod input;
 mod layout;
